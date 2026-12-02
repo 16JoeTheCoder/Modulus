@@ -1,15 +1,24 @@
 import * as THREE from 'three';
-import { createStarterBuild, TRACKS_BY_ID, TRACKS_CATALOG } from '../content';
+import {
+  createOeBuildForChassis,
+  createStarterBuild,
+  TRACKS_BY_ID,
+  TRACKS_CATALOG,
+} from '../content';
 import {
   CURRENT_PHYSICS_VERSION,
   CURRENT_RULESET_VERSION,
+  DEFAULT_CONTROL_SETTINGS,
   FIXED_SIM_DT,
   FIXED_SIM_HZ,
   INPUT_FLAG,
   normalizeBuildSchemaVersion,
   normalizeTrackVersion,
+  type ControlSettings,
+  type CookedCause,
   type DamageZoneTuple,
   type IFixedStepInputFrame,
+  type InputSourceKind,
   type IVehicleCollisionHandle,
   type IVehicleRenderHandle,
   type IVehicleStateSnapshot,
@@ -22,8 +31,10 @@ import { compileVehicleBuild } from './math/vehicleCompiler';
 import { PluginRegistry } from './PluginRegistry';
 import { LapSectorTimer } from './timing';
 import {
+  classifyLeaderboardBuildClass,
   DEFAULT_BALANCE_CONFIG,
   DEFAULT_KEY_BINDINGS,
+  evaluateMechanicDiagnosis,
   type CameraPreset,
   type ICompiledVehicle,
   type IDrivingAssistConfig,
@@ -32,6 +43,7 @@ import {
   type IInputState,
   type IKeyBindings,
   type ILabOverlayOptions,
+  type ILapTelemetryPeaks,
   type IModulusPlugin,
   type ITrackGeometryData,
   type ITrackSplineSchema,
@@ -44,11 +56,36 @@ import {
 
 export const FIXED_PHYSICS_HZ = FIXED_SIM_HZ;
 export const FIXED_DT = FIXED_SIM_DT;
-/** Allows catching up down to 10 FPS without drifting simulation time behind real wall-clock time. */
-const MAX_SUBSTEPS_PER_FRAME = 12;
+/** Hard cap on mobile substeps per frame to prevent spiral-of-death (06_SPEC §2). */
+export const MOBILE_MAX_SUBSTEPS_PER_FRAME = 4;
+const DESKTOP_MAX_SUBSTEPS_PER_FRAME = 8;
+
+function isMobileEnvironment(): boolean {
+  if (typeof window === 'undefined') return false;
+  const coarse =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches;
+  return coarse || Math.min(window.innerWidth, window.innerHeight) <= 500;
+}
 
 function createZeroDamageZones(): DamageZoneTuple {
   return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+function createInitialLapPeaks(compiled: ICompiledVehicle): ILapTelemetryPeaks {
+  return {
+    engineTempC: 82,
+    engineMaxSafeTempC: compiled.engineMaxSafeTempC,
+    engineLimpMode: false,
+    peakBrakeTempC: 60,
+    brakeFadeThresholdC: compiled.brakeMaxSafeTempC,
+    peakFrontLockup: 0,
+    peakRearSlip: 0,
+    peakScrub: 0,
+    bottomedOutCount: 0,
+    diffuserStalled: false,
+    topGearLimiterTimeS: 0,
+  };
 }
 
 function createWheelRuntimeState(index: WheelIndex, restLengthM: number, ambientTempC: number): IWheelRuntimeState {
@@ -111,11 +148,13 @@ function createInitialRuntimeState(
     speedKph: 0,
     longitudinalG: 0,
     lateralG: 0,
+    verticalG: 0,
     yawRateRadS: 0,
     bodySlipAngleRad: 0,
 
     rawSteerInput: 0,
     commandedSteer: 0,
+    rackAngleRad: 0,
     frontWheelAngleRad: 0,
     reverseState: 'forward',
     transmissionMode: assists.transmissionMode,
@@ -130,8 +169,11 @@ function createInitialRuntimeState(
     shiftTimerS: 0,
     isShifting: false,
     shiftDirection: 0,
+    activeShiftDurationS: compiled.shiftDurationSeconds,
+    shiftProgress01: 0,
     clutchEngagement: 1,
     fuelLiters: compiled.build.fuelAndCooling.fuelLoadL,
+    coolantLiters: compiled.coolantCapacityL ?? 7.5,
 
     downforceFrontN: 0,
     downforceRearN: 0,
@@ -153,6 +195,12 @@ function createInitialRuntimeState(
     ],
 
     damageZones: createZeroDamageZones(),
+    damageSeverity: 'healthy',
+    isCooked: false,
+    cookedReason: null,
+    frameIntegrity: 1,
+    cumulativeNormalImpulseNs: 0,
+    lastDamageImpulseTimeS: -1,
     lastImpact: null,
 
     forceAccumulatorWorld: { x: 0, y: 0, z: 0 },
@@ -177,6 +225,34 @@ function createInitialRuntimeState(
   };
 }
 
+export interface IModulusDebugHandle {
+  engine: ModulusEngine;
+  getRendererInfo: () => {
+    drawCalls: number;
+    triangles: number;
+    geometries: number;
+    textures: number;
+    programs: number;
+  };
+  getDrawCalls: () => number;
+  getGeometryCount: () => number;
+  getSnapshot: () => IVehicleStateSnapshot;
+  getLabOverlays: () => ILabOverlayOptions;
+  getVisualMode: () => VisualMode;
+  getCameraPreset: () => CameraPreset;
+  isWebglContextLost: () => boolean;
+  loseContext: () => boolean;
+  restoreContext: () => boolean;
+  setCookedForTest: (reason: CookedCause) => void;
+}
+
+declare global {
+  interface Window {
+    __modulusEngine?: ModulusEngine;
+    __MODULUS_DEBUG__?: IModulusDebugHandle;
+  }
+}
+
 /**
  * MODULUS Core 120Hz Deterministic Simulation & Single-Context Three.js Host
  * Decoupled 100% from React reconciliation.
@@ -192,14 +268,22 @@ export class ModulusEngine implements IEngineContext {
 
   private visualMode: VisualMode = 'lab';
   private sessionMode: SessionMode = 'practice';
-  private cameraPreset: CameraPreset = 'cockpit';
+  private cameraPreset: CameraPreset = 'chase';
   private simulationPaused = false;
+  private webglContextLost = false;
+  private loseContextExt: WEBGL_lose_context | null = null;
+
   private fixedStepListeners = new Set<
     (tick: number, inputFrame: IFixedStepInputFrame, snapshot: IVehicleStateSnapshot) => void
   >();
   private assists: IDrivingAssistConfig = {
     transmissionMode: 'auto',
     assistPreset: 'beginner',
+  };
+  private controlSettings: ControlSettings = {
+    ...DEFAULT_CONTROL_SETTINGS,
+    advanced: { ...DEFAULT_CONTROL_SETTINGS.advanced },
+    keyBindings: { ...DEFAULT_CONTROL_SETTINGS.keyBindings },
   };
   private keyBindings: IKeyBindings = {
     throttle: [...DEFAULT_KEY_BINDINGS.throttle],
@@ -218,6 +302,8 @@ export class ModulusEngine implements IEngineContext {
     cgSphere: true,
     aeroVectors: true,
     highlightedModule: null,
+    hoodOpen: false,
+    pulledWheel: false,
   };
 
   private balanceConfig: IGlobalBalanceConfig = DEFAULT_BALANCE_CONFIG;
@@ -225,6 +311,9 @@ export class ModulusEngine implements IEngineContext {
   private trackGeometry: ITrackGeometryData | null = null;
   private compiledVehicle: ICompiledVehicle;
   private runtimeState: IVehicleRuntimeState;
+  private lapPeaks: ILapTelemetryPeaks;
+  private prevWheelBottomedOut: [boolean, boolean, boolean, boolean] = [false, false, false, false];
+  private wasCooked = false;
 
   private keyboardInput: IInputState = this.createEmptyInput('keyboard');
   private touchInput: IInputState = this.createEmptyInput('touch');
@@ -249,6 +338,8 @@ export class ModulusEngine implements IEngineContext {
   private simTick = 0;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
   private boundOnResize: () => void;
+  private boundOnContextLost: (event: Event) => void;
+  private boundOnContextRestored: () => void;
   private passedMidTrack = false;
   private sectorStartTimeMs = 0;
   private bestSectorTimesMs: Array<number | null> = [null, null, null];
@@ -259,11 +350,23 @@ export class ModulusEngine implements IEngineContext {
     const starterBuild = createStarterBuild();
     this.compiledVehicle = compileVehicleBuild(starterBuild, this.balanceConfig);
     this.runtimeState = createInitialRuntimeState(this.compiledVehicle, this.activeTrack, this.assists);
+    this.lapPeaks = createInitialLapPeaks(this.compiledVehicle);
     this.registry.registerAll(initialPlugins);
     this.boundOnResize = () => this.scheduleResize();
+    this.boundOnContextLost = (event: Event) => {
+      event.preventDefault();
+      this.webglContextLost = true;
+      this.accumulatorS = 0;
+      this.events.emit('webgl:context-lost', undefined);
+    };
+    this.boundOnContextRestored = () => {
+      this.webglContextLost = false;
+      this.applyCanvasDimensions();
+      this.events.emit('webgl:context-restored', undefined);
+    };
   }
 
-  private createEmptyInput(source: 'keyboard' | 'touch' | 'ai'): IInputState {
+  private createEmptyInput(source: InputSourceKind): IInputState {
     return {
       throttle: 0,
       brake: 0,
@@ -279,34 +382,125 @@ export class ModulusEngine implements IEngineContext {
     };
   }
 
+  private installDebugHandle(): void {
+    if (typeof window === 'undefined') return;
+    window.__modulusEngine = this;
+    window.__MODULUS_DEBUG__ = {
+      engine: this,
+      getRendererInfo: () => {
+        const info = this.renderer?.info;
+        return {
+          drawCalls: info?.render.calls ?? 0,
+          triangles: info?.render.triangles ?? 0,
+          geometries: info?.memory.geometries ?? 0,
+          textures: info?.memory.textures ?? 0,
+          programs: info?.programs?.length ?? 0,
+        };
+      },
+      getDrawCalls: () => this.renderer?.info.render.calls ?? 0,
+      getGeometryCount: () => this.renderer?.info.memory.geometries ?? 0,
+      getSnapshot: () => this.getVehicleSnapshot(),
+      getLabOverlays: () => ({ ...this.labOverlays }),
+      getVisualMode: () => this.visualMode,
+      getCameraPreset: () => this.cameraPreset,
+      isWebglContextLost: () => this.webglContextLost,
+      loseContext: () => {
+        if (this.loseContextExt) {
+          this.loseContextExt.loseContext();
+          return true;
+        }
+        if (this.canvas) {
+          const ev = new Event('webglcontextlost', { cancelable: true });
+          this.canvas.dispatchEvent(ev);
+          return true;
+        }
+        return false;
+      },
+      restoreContext: () => {
+        if (this.loseContextExt) {
+          this.loseContextExt.restoreContext();
+          return true;
+        }
+        if (this.canvas) {
+          this.canvas.dispatchEvent(new Event('webglcontextrestored'));
+          return true;
+        }
+        return false;
+      },
+      setCookedForTest: (reason: CookedCause) => {
+        const st = this.runtimeState;
+        st.isCooked = true;
+        st.cookedReason = reason;
+        st.damageSeverity = 'cooked';
+        if (reason === 'overheat') {
+          st.engineTempC = this.compiledVehicle.engineMaxSafeTempC + 26;
+          st.engineLimpMode = true;
+          st.engineBlown = true;
+        } else if (reason === 'frame') {
+          st.frameIntegrity = 0.1;
+        } else if (reason === 'driveline') {
+          st.damageZones[9] = 1.0;
+        } else if (reason === 'fuel') {
+          st.fuelLiters = 0;
+        }
+        this.wasCooked = true;
+        this.events.emit('vehicle:cooked', {
+          reason,
+          vehicleId: st.vehicleId,
+          tick: this.simTick,
+          engineTempC: st.engineTempC,
+          frameIntegrity: st.frameIntegrity,
+          drivelineDamage: st.damageZones[9],
+          fuelLiters: st.fuelLiters,
+        });
+      },
+    };
+  }
+
   /**
    * Mounts the SINGLE persistent WebGL context onto the host canvas.
    * Never destroys/recreates WebGL on resize or orientation change (iOS Safari safe).
    */
   public async mountCanvas(canvas: HTMLCanvasElement): Promise<void> {
-    if (typeof window !== 'undefined') {
-      (window as unknown as { __modulusEngine?: ModulusEngine }).__modulusEngine = this;
-    }
+    this.installDebugHandle();
 
     if (this.canvas === canvas && this.renderer) {
       this.applyCanvasDimensions();
       return;
     }
 
+    if (this.canvas && this.canvas !== canvas) {
+      this.canvas.removeEventListener('webglcontextlost', this.boundOnContextLost);
+      this.canvas.removeEventListener('webglcontextrestored', this.boundOnContextRestored);
+    }
+
     this.canvas = canvas;
+    canvas.addEventListener('webglcontextlost', this.boundOnContextLost, false);
+    canvas.addEventListener('webglcontextrestored', this.boundOnContextRestored, false);
+
     if (!this.renderer) {
-      this.renderer = new THREE.WebGLRenderer({
-        canvas,
-        antialias: true,
-        powerPreference: 'high-performance',
-        alpha: false,
-        stencil: false,
-      });
-      this.renderer.shadowMap.enabled = true;
-      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = 1.05;
-      this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+      try {
+        this.renderer = new THREE.WebGLRenderer({
+          canvas,
+          antialias: !isMobileEnvironment(),
+          powerPreference: 'high-performance',
+          alpha: false,
+          stencil: false,
+        });
+        this.renderer.shadowMap.enabled = true;
+        this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        this.renderer.toneMappingExposure = 1.05;
+        this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+        const gl = this.renderer.getContext();
+        this.loseContextExt = gl?.getExtension('WEBGL_lose_context') ?? null;
+        this.webglContextLost = false;
+      } catch (err) {
+        console.warn('[ModulusEngine] WebGL initialization failed, entering recovery state:', err);
+        this.renderer = null;
+        this.webglContextLost = true;
+        this.events.emit('webgl:context-lost', undefined);
+      }
     }
 
     this.applyCanvasDimensions();
@@ -330,14 +524,15 @@ export class ModulusEngine implements IEngineContext {
   }
 
   private applyCanvasDimensions(): void {
-    if (!this.renderer || !this.canvas) return;
+    if (!this.renderer || !this.canvas || this.webglContextLost) return;
     const parent = this.canvas.parentElement;
     const width = Math.max(1, parent?.clientWidth ?? window.innerWidth);
     const height = Math.max(1, parent?.clientHeight ?? window.innerHeight);
 
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const maxDpr = isMobileEnvironment() ? 1.5 : 2;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     this.renderer.setSize(width, height, false);
   }
 
@@ -354,20 +549,27 @@ export class ModulusEngine implements IEngineContext {
       const rawDtS = Math.max(0, Math.min(0.1, (nowMs - this.lastFrameTimeMs) / 1000));
       this.lastFrameTimeMs = nowMs;
 
+      if (this.webglContextLost) {
+        this.accumulatorS = 0;
+        return;
+      }
+
+      const maxSubsteps = isMobileEnvironment()
+        ? MOBILE_MAX_SUBSTEPS_PER_FRAME
+        : DESKTOP_MAX_SUBSTEPS_PER_FRAME;
+
       if (this.visualMode === 'track' && !this.simulationPaused) {
-        // Advance fewer fixed ticks per wall second while preserving simulated mph and lap timing.
         this.accumulatorS += rawDtS * this.balanceConfig.physics_bias.driving_pace;
         let substeps = 0;
-        while (this.accumulatorS >= FIXED_DT && substeps < MAX_SUBSTEPS_PER_FRAME) {
+        while (this.accumulatorS >= FIXED_DT && substeps < maxSubsteps) {
           this.stepSingleFixedTick(FIXED_DT);
           this.accumulatorS -= FIXED_DT;
           substeps++;
         }
-        if (substeps === MAX_SUBSTEPS_PER_FRAME && this.accumulatorS > FIXED_DT * 2) {
+        if (substeps === maxSubsteps && this.accumulatorS > FIXED_DT * 2) {
           this.accumulatorS = FIXED_DT;
         }
       } else {
-        // In Engineering Lab or Paused mode, freeze simulation time cleanly
         this.accumulatorS = 0;
       }
 
@@ -377,8 +579,14 @@ export class ModulusEngine implements IEngineContext {
           : 1.0;
       this.registry.renderAll(alpha, this.runtimeState);
 
-      if (this.renderer) {
-        this.renderer.render(this.scene, this.camera);
+      if (this.renderer && !this.webglContextLost) {
+        try {
+          this.renderer.render(this.scene, this.camera);
+        } catch (err) {
+          console.warn('[ModulusEngine] Render skipped during context loss:', err);
+          this.webglContextLost = true;
+          this.events.emit('webgl:context-lost', undefined);
+        }
       }
     };
 
@@ -387,8 +595,7 @@ export class ModulusEngine implements IEngineContext {
 
   /**
    * Executes one deterministic 120 Hz fixed simulation tick.
-   * Zero 1-tick lag: input plugins (priority 30-35) shape raw hardware input directly into
-   * `activeInput` & `fixedInputFrame` BEFORE powertrain/solver/rapier (priority 40-75) consume it.
+   * `resetVehicle` executes AFTER `stepPhysics()` so AI or player resets are never overwritten mid-step.
    */
   private stepSingleFixedTick(dt: number): void {
     this.simTick = (this.simTick + 1) >>> 0;
@@ -398,14 +605,20 @@ export class ModulusEngine implements IEngineContext {
     this.runtimeState.assistPreset = this.assists.assistPreset;
 
     this.mergeHardwareInputs();
+    this.registry.stepPhysics(dt, this.runtimeState, this.activeInput);
+
+    // Execute player or AI reset AFTER stepPhysics so it is never overwritten mid-step
     if (this.activeInput.resetVehicle) {
       this.activeInput.resetVehicle = false;
       this.keyboardInput.resetVehicle = false;
       this.touchInput.resetVehicle = false;
       this.resetVehicleToStart();
+      this.clearEdgeTriggeredInputs();
+      return;
     }
 
-    this.registry.stepPhysics(dt, this.runtimeState, this.activeInput);
+    this.updateSessionTelemetryPeaks(dt);
+    this.checkCookedTransition();
     this.captureFixedInputFrame();
     this.updateLapAndSectorTiming(dt);
 
@@ -420,7 +633,10 @@ export class ModulusEngine implements IEngineContext {
       }
     }
 
-    // Clear edge-triggered input flags after one physics step
+    this.clearEdgeTriggeredInputs();
+  }
+
+  private clearEdgeTriggeredInputs(): void {
     this.keyboardInput.gearUp = false;
     this.keyboardInput.gearDown = false;
     this.keyboardInput.brakeFreshPress = false;
@@ -433,6 +649,59 @@ export class ModulusEngine implements IEngineContext {
     this.activeInput.gearDown = false;
     this.activeInput.brakeFreshPress = false;
     this.activeInput.reverseRequest = false;
+  }
+
+  private updateSessionTelemetryPeaks(dt: number): void {
+    const st = this.runtimeState;
+    const comp = this.compiledVehicle;
+    const peaks = this.lapPeaks;
+
+    if (st.engineTempC > peaks.engineTempC) peaks.engineTempC = st.engineTempC;
+    if (st.engineLimpMode) peaks.engineLimpMode = true;
+    if (st.diffuserStalled) peaks.diffuserStalled = true;
+
+    for (let i = 0; i < 4; i++) {
+      const w = st.wheels[i];
+      if (w.brakeTempC > peaks.peakBrakeTempC) peaks.peakBrakeTempC = w.brakeTempC;
+      if (w.scrubIntensity > peaks.peakScrub) peaks.peakScrub = w.scrubIntensity;
+      if (i < 2 && w.lockupIntensity > peaks.peakFrontLockup) {
+        peaks.peakFrontLockup = w.lockupIntensity;
+      }
+      if (i >= 2 && Math.abs(w.slipRatio) > peaks.peakRearSlip) {
+        peaks.peakRearSlip = Math.abs(w.slipRatio);
+      }
+      if (w.bottomedOut && !this.prevWheelBottomedOut[i]) {
+        peaks.bottomedOutCount += 1;
+      }
+      this.prevWheelBottomedOut[i] = w.bottomedOut;
+    }
+
+    const topGear = comp.build.drivetrain.gearRatios.length;
+    if (
+      st.gear >= topGear &&
+      st.engineRpm >= comp.revLimiterRpm - 120 &&
+      this.activeInput.throttle > 0.7
+    ) {
+      peaks.topGearLimiterTimeS += dt;
+    }
+  }
+
+  private checkCookedTransition(): void {
+    const st = this.runtimeState;
+    if (st.isCooked && !this.wasCooked && st.cookedReason) {
+      this.wasCooked = true;
+      this.events.emit('vehicle:cooked', {
+        reason: st.cookedReason,
+        vehicleId: st.vehicleId,
+        tick: this.simTick,
+        engineTempC: st.engineTempC,
+        frameIntegrity: st.frameIntegrity,
+        drivelineDamage: st.damageZones[9],
+        fuelLiters: st.fuelLiters,
+      });
+    } else if (!st.isCooked) {
+      this.wasCooked = false;
+    }
   }
 
   private captureFixedInputFrame(): void {
@@ -470,9 +739,14 @@ export class ModulusEngine implements IEngineContext {
     this.stop();
     window.removeEventListener('resize', this.boundOnResize);
     window.removeEventListener('orientationchange', this.boundOnResize);
+    if (this.canvas) {
+      this.canvas.removeEventListener('webglcontextlost', this.boundOnContextLost);
+      this.canvas.removeEventListener('webglcontextrestored', this.boundOnContextRestored);
+    }
     this.registry.disposeAll();
     this.renderer?.dispose();
     this.renderer = null;
+    this.loseContextExt = null;
   }
 
   private mergeHardwareInputs(): void {
@@ -503,7 +777,12 @@ export class ModulusEngine implements IEngineContext {
       ? 'ai'
       : touchActive
       ? 'touch'
-      : 'keyboard';
+      : this.keyboardInput.inputSource || 'keyboard';
+  }
+
+  private getCurrentBuildClass() {
+    const oeBuild = createOeBuildForChassis(this.compiledVehicle.build.chassisId);
+    return classifyLeaderboardBuildClass(this.compiledVehicle.build, oeBuild);
   }
 
   private updateLapAndSectorTiming(dt: number): void {
@@ -511,10 +790,12 @@ export class ModulusEngine implements IEngineContext {
     if (!geom) return;
 
     const st = this.runtimeState;
+    const buildClass = this.getCurrentBuildClass();
+    const inputSource = this.activeInput.inputSource;
+
     if (this.lapTimer) {
-      // While unarmed on the standing grid, use horizontal speed so initial vertical suspension settle doesn't start the clock.
       const planarSpeedMs = Math.hypot(st.linearVelocityWorld.x, st.linearVelocityWorld.z);
-      const res = this.lapTimer.stepVehicle({
+      const stepParams = {
         tick: this.simTick,
         dt,
         vehicleId: st.vehicleId,
@@ -527,7 +808,11 @@ export class ModulusEngine implements IEngineContext {
         chassisId: this.compiledVehicle.build.chassisId,
         pwrRatio: this.compiledVehicle.pwrRatioHpPerKg,
         isAiAssisted: st.aiEnabled,
-      });
+        lastImpact: st.lastImpact,
+        buildClass,
+        inputSource,
+      };
+      const res = this.lapTimer.stepVehicle(stepParams as Parameters<LapSectorTimer['stepVehicle']>[0]);
 
       const ts = res.state;
       st.splineProgress = ts.splineProgress;
@@ -556,14 +841,21 @@ export class ModulusEngine implements IEngineContext {
       }
       if (res.lapFinished) {
         const lf = res.lapFinished;
+        const telemetryPeaks = { ...this.lapPeaks };
+        const mechanicDiagnosis = evaluateMechanicDiagnosis(telemetryPeaks);
         this.events.emit('lap:finished', {
           ...lf,
+          buildClass: lf.buildClass ?? buildClass,
+          inputSource: lf.inputSource ?? inputSource,
+          telemetryPeaks,
+          mechanicDiagnosis,
           sectorTimesMs: [
             lf.sectorTimesMs[0] ?? 0,
             lf.sectorTimesMs[1] ?? 0,
             lf.sectorTimesMs[2] ?? 0,
           ] as [number, number, number],
         });
+        this.lapPeaks = createInitialLapPeaks(this.compiledVehicle);
       }
       return;
     }
@@ -577,7 +869,6 @@ export class ModulusEngine implements IEngineContext {
       st.peakLapSpeedKph = st.speedKph;
     }
 
-    // Standing-start arming: clock stays 0:00.000 until first launch movement or throttle
     if (!st.lapArmed) {
       if (st.forwardSpeedMs > 0.35 || this.activeInput.throttle > 0.1 || st.aiEnabled) {
         st.lapArmed = true;
@@ -587,9 +878,9 @@ export class ModulusEngine implements IEngineContext {
     }
 
     const halfWidth = closest.sample.widthM * 0.5;
-    if (Math.abs(closest.lateralOffsetM) > halfWidth + 2.5) {
+    if (Math.abs(closest.lateralOffsetM) > halfWidth + 1.2) {
       st.offTrackCount++;
-      if (st.offTrackCount > 120 && st.lapValid) {
+      if (st.offTrackCount > 36 && st.lapValid) {
         st.lapValid = false;
         if (!this.invalidReasons.includes('off_track')) {
           this.invalidReasons.push('off_track');
@@ -678,7 +969,6 @@ export class ModulusEngine implements IEngineContext {
       });
     }
 
-    // Start/Finish Line Crossing
     if (this.passedMidTrack && prevProgress > 0.85 && nextProgress < 0.15) {
       const finishedLapTime = st.currentLapTimeMs;
       const s3Split = Math.max(0, finishedLapTime - this.sectorStartTimeMs);
@@ -698,6 +988,9 @@ export class ModulusEngine implements IEngineContext {
       if (isPersonalBest) {
         st.bestLapTimeMs = finishedLapTime;
       }
+
+      const telemetryPeaks = { ...this.lapPeaks };
+      const mechanicDiagnosis = evaluateMechanicDiagnosis(telemetryPeaks);
 
       this.events.emit('lap:finished', {
         trackId: this.activeTrack.id,
@@ -719,6 +1012,8 @@ export class ModulusEngine implements IEngineContext {
         physicsVersion: CURRENT_PHYSICS_VERSION,
         rulesetVersion: CURRENT_RULESET_VERSION,
         buildSchemaVersion: normalizeBuildSchemaVersion(this.compiledVehicle.build.buildSchemaVersion),
+        buildClass,
+        inputSource,
         sectorNames,
         deltaToBestLapMs,
         isPersonalBest,
@@ -727,6 +1022,8 @@ export class ModulusEngine implements IEngineContext {
         orderedCheckpointsHit: [0, 1, 2],
         peakSpeedMs: Math.round((st.peakLapSpeedKph / 3.6) * 100) / 100,
         verificationLevel: 'local',
+        telemetryPeaks,
+        mechanicDiagnosis,
       });
 
       st.currentLap += 1;
@@ -739,10 +1036,15 @@ export class ModulusEngine implements IEngineContext {
       st.checkpointMask = 0;
       this.invalidReasons = [];
       this.passedMidTrack = false;
+      this.lapPeaks = createInitialLapPeaks(this.compiledVehicle);
     }
   }
 
   // --- IEngineContext Implementation ---
+
+  public getLapTelemetryPeaks(): ILapTelemetryPeaks {
+    return { ...this.lapPeaks };
+  }
 
   public getVisualMode(): VisualMode {
     return this.visualMode;
@@ -753,6 +1055,7 @@ export class ModulusEngine implements IEngineContext {
     this.visualMode = mode;
     if (mode === 'track') {
       this.simulationPaused = false;
+      this.setLabOverlayOptions({ highlightedModule: null, hoodOpen: false, pulledWheel: false });
       this.resetVehicleToStart();
     }
     this.events.emit('mode:changed', { mode });
@@ -795,6 +1098,30 @@ export class ModulusEngine implements IEngineContext {
     return { ...this.assists };
   }
 
+  public getControlSettings(): ControlSettings {
+    return {
+      ...this.controlSettings,
+      advanced: { ...this.controlSettings.advanced },
+      keyBindings: { ...this.controlSettings.keyBindings },
+    };
+  }
+
+  public setControlSettings(patch: Partial<ControlSettings>): void {
+    this.controlSettings = {
+      ...this.controlSettings,
+      ...patch,
+      advanced: {
+        ...this.controlSettings.advanced,
+        ...(patch.advanced ?? {}),
+      },
+      keyBindings: {
+        ...this.controlSettings.keyBindings,
+        ...(patch.keyBindings ?? {}),
+      },
+    };
+    this.events.emit('controls:changed', { settings: this.getControlSettings() });
+  }
+
   public setKeyBindings(partial: Partial<IKeyBindings>): void {
     this.keyBindings = {
       ...this.keyBindings,
@@ -816,9 +1143,14 @@ export class ModulusEngine implements IEngineContext {
       wireframe: this.labOverlays.wireframe,
       cgSphere: this.labOverlays.cgSphere,
       aeroVectors: this.labOverlays.aeroVectors,
+      hoodOpen: this.labOverlays.hoodOpen,
+      pulledWheel: this.labOverlays.pulledWheel,
     });
     if ('highlightedModule' in partial) {
       this.events.emit('lab:highlight-module', {
+        module: this.labOverlays.highlightedModule,
+      });
+      this.events.emit('lab:highlightModule', {
         module: this.labOverlays.highlightedModule,
       });
     }
@@ -845,10 +1177,22 @@ export class ModulusEngine implements IEngineContext {
   public updateBuild(build: IVehicleBuildConfig): ICompiledVehicle {
     this.compiledVehicle = compileVehicleBuild(build, this.balanceConfig);
     this.runtimeState.fuelLiters = build.fuelAndCooling.fuelLoadL;
+    this.runtimeState.coolantLiters = this.compiledVehicle.coolantCapacityL ?? 7.5;
+    this.runtimeState.activeShiftDurationS = this.compiledVehicle.shiftDurationSeconds;
+    this.lapPeaks = createInitialLapPeaks(this.compiledVehicle);
     this.registry.notifyBuildCompiled(this.compiledVehicle);
     this.events.emit('car:build-updated', { build, compiled: this.compiledVehicle });
     this.events.emit('car:rebuilt', { compiled: this.compiledVehicle });
     return this.compiledVehicle;
+  }
+
+  public restoreOeBuild(chassisId?: string): ICompiledVehicle {
+    const targetChassisId = chassisId ?? this.compiledVehicle.build.chassisId;
+    const oeBuild = createOeBuildForChassis(targetChassisId, this.compiledVehicle.build.id);
+    const compiled = this.updateBuild(oeBuild);
+    this.events.emit('lab:restoreOe', { chassisId: targetChassisId, build: oeBuild });
+    this.events.emit('lab:restore-oe', { chassisId: targetChassisId, build: oeBuild });
+    return compiled;
   }
 
   public getActiveTrack(): ITrackSplineSchema {
@@ -856,7 +1200,7 @@ export class ModulusEngine implements IEngineContext {
   }
 
   public selectTrack(trackId: string): void {
-    const next = TRACKS_BY_ID.get(trackId);
+    const next = TRACKS_BY_ID.get(trackId) ?? TRACKS_CATALOG[0];
     if (!next) return;
     this.activeTrack = next;
     this.runtimeState.ambientTempC = next.ambientTempC;
@@ -1002,6 +1346,7 @@ export class ModulusEngine implements IEngineContext {
       vehicleId: st.vehicleId,
       slotIndex: 0,
       controllerKind: st.aiEnabled ? 'ai' : 'local',
+      inputSource: inp.inputSource,
       position: { ...st.position },
       rotation: { ...st.rotation },
       linearVelocityWorld: { ...st.linearVelocityWorld },
@@ -1010,14 +1355,17 @@ export class ModulusEngine implements IEngineContext {
       forwardSpeedMs: st.forwardSpeedMs,
       longitudinalG: st.longitudinalG,
       lateralG: st.lateralG,
+      verticalG: st.verticalG,
       yawRateRadS: st.yawRateRadS,
       bodySlipAngleRad: st.bodySlipAngleRad,
       rawSteerInput: st.rawSteerInput,
       commandedSteer: st.commandedSteer,
+      rackAngleRad: st.rackAngleRad,
       frontWheelAngleRad: st.frontWheelAngleRad,
       throttle: inp.throttle,
       brake: inp.brake,
       handbrake: inp.handbrake,
+      clutchEngagement: st.clutchEngagement,
       brakeLightOn,
       reverseState: st.reverseState,
       transmissionMode: st.transmissionMode,
@@ -1025,6 +1373,8 @@ export class ModulusEngine implements IEngineContext {
       gear: st.gear,
       isShifting: st.isShifting,
       shiftDirection: st.shiftDirection,
+      activeShiftDurationS: st.activeShiftDurationS,
+      shiftProgress01: st.shiftProgress01,
       engineRpm: st.engineRpm,
       idleRpm: comp.idleRpm,
       redlineRpm: comp.redlineRpm,
@@ -1034,6 +1384,7 @@ export class ModulusEngine implements IEngineContext {
       maxBoostBar: comp.maxBoostBar,
       fuelLiters: st.fuelLiters,
       fuelCapacityL: Math.max(5, comp.build.fuelAndCooling.fuelLoadL),
+      coolantLiters: st.coolantLiters,
       engineTempC: st.engineTempC,
       engineMaxSafeTempC: comp.engineMaxSafeTempC,
       engineLimpMode: st.engineLimpMode,
@@ -1042,7 +1393,15 @@ export class ModulusEngine implements IEngineContext {
       diffuserStalled: st.diffuserStalled,
       wheels: [mapWheel(0), mapWheel(1), mapWheel(2), mapWheel(3)],
       damageZones: [...st.damageZones] as DamageZoneTuple,
-      lastImpact: st.lastImpact ? { ...st.lastImpact, localDirection: { ...st.lastImpact.localDirection } } : null,
+      damageSeverity: st.damageSeverity,
+      isCooked: st.isCooked,
+      cookedReason: st.cookedReason,
+      frameIntegrity: st.frameIntegrity,
+      cumulativeNormalImpulseNs: st.cumulativeNormalImpulseNs,
+      lastDamageImpulseTimeS: st.lastDamageImpulseTimeS,
+      lastImpact: st.lastImpact
+        ? { ...st.lastImpact, localDirection: { ...st.lastImpact.localDirection } }
+        : null,
       lapNumber: st.currentLap,
       sectorIndex: st.currentSector,
       sectorCount: 3,
@@ -1096,10 +1455,12 @@ export class ModulusEngine implements IEngineContext {
     st.speedKph = 0;
     st.longitudinalG = 0;
     st.lateralG = 0;
+    st.verticalG = 0;
     st.yawRateRadS = 0;
     st.bodySlipAngleRad = 0;
     st.rawSteerInput = 0;
     st.commandedSteer = 0;
+    st.rackAngleRad = 0;
     st.frontWheelAngleRad = 0;
     st.reverseState = 'forward';
     st.engineRpm = this.compiledVehicle.idleRpm;
@@ -1111,12 +1472,25 @@ export class ModulusEngine implements IEngineContext {
     st.isShifting = false;
     st.shiftDirection = 0;
     st.shiftTimerS = 0;
+    st.activeShiftDurationS = this.compiledVehicle.shiftDurationSeconds;
+    st.shiftProgress01 = 0;
+    st.clutchEngagement = 1;
     st.fuelLiters = this.compiledVehicle.build.fuelAndCooling.fuelLoadL;
+    st.coolantLiters = this.compiledVehicle.coolantCapacityL ?? 7.5;
     st.engineTempC = 82;
     st.engineLimpMode = false;
     st.engineBlown = false;
     st.damageZones = createZeroDamageZones();
+    st.damageSeverity = 'healthy';
+    st.isCooked = false;
+    st.cookedReason = null;
+    st.frameIntegrity = 1;
+    st.cumulativeNormalImpulseNs = 0;
+    st.lastDamageImpulseTimeS = -1;
     st.lastImpact = null;
+    this.wasCooked = false;
+    this.lapPeaks = createInitialLapPeaks(this.compiledVehicle);
+    this.prevWheelBottomedOut = [false, false, false, false];
     st.forceAccumulatorWorld = { x: 0, y: 0, z: 0 };
     st.torqueAccumulatorWorld = { x: 0, y: 0, z: 0 };
     st.pointForces.length = 0;
@@ -1142,6 +1516,7 @@ export class ModulusEngine implements IEngineContext {
       w.lateralForceN = 0;
       w.driveTorqueNm = 0;
       w.brakeTorqueNm = 0;
+      w.bottomedOut = false;
       w.tireTempC = this.activeTrack.ambientTempC + 28;
       w.tireWear = 0;
       w.brakeTempC = this.activeTrack.ambientTempC + 40;

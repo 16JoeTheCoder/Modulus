@@ -1,7 +1,7 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import {
+  DAMAGE_NORMAL_IMPULSE_MIN_NS,
   surfaceCodeToType as contractSurfaceCodeToType,
-  type DamageZoneId,
   type IVehicleImpactPulse,
 } from '../../contracts/simulation';
 import {
@@ -17,6 +17,14 @@ import {
   type SurfaceType,
   type Vec3,
 } from '../../core/types';
+import {
+  applyNormalImpulseDamage,
+  projectHullContactToDamageZone,
+  resetVehicleDamageState,
+  syncDamageBandAndCookedState,
+} from './damageModel';
+
+export * from './damageModel';
 
 let rapierInitPromise: Promise<void> | null = null;
 
@@ -89,47 +97,17 @@ function computeBasisFromQuat(q: Quat): {
   return { left, right, up, forward };
 }
 
-function localToWorld(state: IVehicleRuntimeState, local: Vec3): Vec3 {
+function localToWorldInto(state: IVehicleRuntimeState, lxIn: number, lyIn: number, lzIn: number, out: Vec3): void {
   const lx = -state.rightWorld.x;
   const ly = -state.rightWorld.y;
   const lz = -state.rightWorld.z;
-  return {
-    x: state.position.x + lx * local.x + state.upWorld.x * local.y + state.forwardWorld.x * local.z,
-    y: state.position.y + ly * local.x + state.upWorld.y * local.y + state.forwardWorld.y * local.z,
-    z: state.position.z + lz * local.x + state.upWorld.z * local.y + state.forwardWorld.z * local.z,
-  };
+  out.x = state.position.x + lx * lxIn + state.upWorld.x * lyIn + state.forwardWorld.x * lzIn;
+  out.y = state.position.y + ly * lxIn + state.upWorld.y * lyIn + state.forwardWorld.y * lzIn;
+  out.z = state.position.z + lz * lxIn + state.upWorld.z * lyIn + state.forwardWorld.z * lzIn;
 }
 
 function surfaceCodeToType(code: number): SurfaceType {
   return contractSurfaceCodeToType(code);
-}
-
-function classifyImpactDamageZone(localDir: Vec3): { zone: DamageZoneId; zoneIndex: number; secondaryIndex?: number } {
-  // localDir points along the sudden impulse (direction the chassis was shoved in car-local space: +X left, +Y up, +Z forward)
-  // A front wall impact shoves the car backward (-Z). A left-wall hit shoves the car right (-X).
-  const ax = Math.abs(localDir.x);
-  const az = Math.abs(localDir.z);
-  if (az >= ax * 1.15) {
-    if (localDir.z <= 0) {
-      // Front hit (also affects cooling on harder hits)
-      return { zone: 'front', zoneIndex: 4, secondaryIndex: 8 };
-    }
-    return { zone: 'rear', zoneIndex: 5, secondaryIndex: 9 };
-  }
-  if (ax >= az * 1.15) {
-    if (localDir.x < 0) {
-      // Hit on Left side (shoved right = -X)
-      return { zone: 'left_side', zoneIndex: 6 };
-    }
-    return { zone: 'right_side', zoneIndex: 7 };
-  }
-  // Corner hit: classify into wheel corners (0: FL, 1: FR, 2: RL, 3: RR)
-  const isFront = localDir.z <= 0;
-  const isLeft = localDir.x < 0;
-  if (isFront && isLeft) return { zone: 'wheel_fl', zoneIndex: 0, secondaryIndex: 4 };
-  if (isFront && !isLeft) return { zone: 'wheel_fr', zoneIndex: 1, secondaryIndex: 4 };
-  if (!isFront && isLeft) return { zone: 'wheel_rl', zoneIndex: 2, secondaryIndex: 5 };
-  return { zone: 'wheel_rr', zoneIndex: 3, secondaryIndex: 5 };
 }
 
 const FIXED_DEFAULT_DT = 1 / 120;
@@ -139,7 +117,7 @@ const BUMP_TRAVEL_M = 0.085;
 
 export class PhysicsRapierPlugin implements IModulusPlugin {
   public readonly id = 'physics-rapier';
-  public readonly version = '1.0.0';
+  public readonly version = '2.1.0';
   public readonly priority = 75;
 
   private ctx: IEngineContext | null = null;
@@ -158,13 +136,19 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
   private triangleSurfaces: Uint8Array | null = null;
   private roadTriangleCount = 0;
 
+  // Pooled 4 wheel RAPIER.Ray instances + scratch vectors (zero per-tick GC)
+  private wheelRays: [RAPIER.Ray, RAPIER.Ray, RAPIER.Ray, RAPIER.Ray] | null = null;
+  private scratchComWorld: Vec3 = { x: 0, y: 0, z: 0 };
+  private scratchRayOrigin: Vec3 = { x: 0, y: 0, z: 0 };
+  private rayFilterPredicate: ((col: RAPIER.Collider) => boolean) | undefined = undefined;
+
   private appliedMassKg = 0;
   private appliedInertiaBias = 1.0;
   private vehicleCompiledInertiaBias = 1.0;
   private prevLinvel: Vec3 = { x: 0, y: 0, z: 0 };
   private expectedDeltaV: Vec3 = { x: 0, y: 0, z: 0 };
   private impactSeq = 0;
-  private impactCooldownS = 0;
+  private scrapeAudioCooldownS = 0;
   private prevWheelCompression: [number, number, number, number] = [0, 0, 0, 0];
   private prevWheelGrounded: [boolean, boolean, boolean, boolean] = [false, false, false, false];
 
@@ -179,6 +163,14 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
 
     await ensureRapierInitialized();
 
+    // Allocate the 4 pooled wheel rays once (zero per-tick allocation in castWheelRays)
+    this.wheelRays = [
+      new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: -1, z: 0 }),
+      new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: -1, z: 0 }),
+      new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: -1, z: 0 }),
+      new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: -1, z: 0 }),
+    ];
+
     this.world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
     this.world.timestep = FIXED_DEFAULT_DT;
     this.world.numSolverIterations = 6;
@@ -186,7 +178,7 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
     // Fallback flat ground at y = 0 until track-generator emits track:built
     this.createFallbackGround(0);
 
-    // Create dynamic chassis rigid body + elevated upper-body collider
+    // Create dynamic chassis rigid body + single upper-body collider (0 child colliders)
     this.createChassisBody(ctx.getRuntimeState(), this.vehicle);
 
     // If track geometry was already built before physics-rapier initialized, build trimesh now
@@ -211,7 +203,7 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
       this.fallbackGroundCollider = null;
     }
     const halfThick = 0.5;
-    const desc = RAPIER.ColliderDesc.cuboid(4000, halfThick, 4000)
+    const desc = RAPIER.ColliderDesc.cuboid(12000, halfThick, 12000)
       .setTranslation(0, surfaceY - halfThick, 0)
       .setFriction(0.35)
       .setRestitution(0.05);
@@ -226,7 +218,7 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
       .setRotation(state.rotation)
       .setCanSleep(false)
       .setCcdEnabled(true)
-      .setLinearDamping(0.002)
+      .setLinearDamping(0.0)
       .setAngularDamping(0.16);
 
     this.chassisBody = this.world.createRigidBody(bodyDesc);
@@ -268,11 +260,21 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
     );
 
     if (this.chassisCollider) {
+      const hull = vehicle.collisionHull;
       this.chassisCollider.setHalfExtents({
-        x: vehicle.collisionHull.halfExtents.x,
-        y: vehicle.collisionHull.halfExtents.y,
-        z: vehicle.collisionHull.halfExtents.z,
+        x: hull.halfExtents.x,
+        y: hull.halfExtents.y,
+        z: hull.halfExtents.z,
       });
+      // Sync localOffset wrt parent rigid body on every chassis/build swap (03_SPEC §2)
+      this.chassisCollider.setTranslationWrtParent({
+        x: hull.localOffset.x,
+        y: hull.localOffset.y,
+        z: hull.localOffset.z,
+      });
+      this.chassisCollider.setFriction(hull.friction);
+      this.chassisCollider.setRestitution(hull.restitution);
+      this.world?.propagateModifiedBodyPositionsToColliders();
     }
 
     this.appliedMassKg = liveMassKg;
@@ -292,6 +294,7 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
       this.wallCollider = null;
       this.wallColliderHandle = null;
     }
+    this.rayFilterPredicate = undefined;
 
     this.triangleSurfaces = geometry.triangleSurfaces ?? null;
     this.roadTriangleCount = Math.floor(geometry.roadIndices.length / 3);
@@ -313,11 +316,14 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
       geometry.wallVertices.length >= 9 &&
       geometry.wallIndices.length >= 3
     ) {
+      // 04_SPEC §1: Welded continuous barriers (friction: 0.08, restitution: 0.12)
       const wallDesc = RAPIER.ColliderDesc.trimesh(geometry.wallVertices, geometry.wallIndices)
-        .setFriction(0.14)
-        .setRestitution(0.22);
+        .setFriction(0.08)
+        .setRestitution(0.12);
       this.wallCollider = this.world.createCollider(wallDesc);
       this.wallColliderHandle = this.wallCollider.handle;
+      const wallHandle = this.wallColliderHandle;
+      this.rayFilterPredicate = (col: RAPIER.Collider) => col.handle !== wallHandle;
     }
 
     this.world.updateSceneQueries();
@@ -333,9 +339,13 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
     this.chassisBody.resetForces(true);
     this.chassisBody.resetTorques(true);
 
-    this.prevLinvel = { x: 0, y: 0, z: 0 };
-    this.expectedDeltaV = { x: 0, y: 0, z: 0 };
-    this.impactCooldownS = 0;
+    this.prevLinvel.x = 0;
+    this.prevLinvel.y = 0;
+    this.prevLinvel.z = 0;
+    this.expectedDeltaV.x = 0;
+    this.expectedDeltaV.y = 0;
+    this.expectedDeltaV.z = 0;
+    this.scrapeAudioCooldownS = 0;
     this.prevWheelCompression = [0, 0, 0, 0];
     this.prevWheelGrounded = [false, false, false, false];
 
@@ -345,8 +355,11 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
     const state = this.ctx?.getRuntimeState();
     const vehicle = this.vehicle ?? this.ctx?.getCompiledVehicle();
     if (state && vehicle) {
+      resetVehicleDamageState(state, vehicle);
+      state.rackAngleRad = 0;
+      state.verticalG = 0;
       this.applyMassAndColliderDimensions(vehicle, state.fuelLiters, this.balanceConfig.physics_bias.weight_inertia_mult);
-      this.syncChassisTransformToState(state, FIXED_DEFAULT_DT, true);
+      this.syncChassisTransformToState(state, vehicle, FIXED_DEFAULT_DT, true);
       this.castWheelRays(state, vehicle, FIXED_DEFAULT_DT, true);
     }
   }
@@ -404,7 +417,6 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
     }
 
     // 3. Apply accumulated forces, torques, and point forces to Rapier RigidBody
-    //    and track total non-contact force to distinguish genuine wall/car impact impulses.
     body.resetForces(true);
     body.resetTorques(true);
 
@@ -458,20 +470,22 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
     world.timestep = dt;
     world.step();
 
-    // 5. Read back rigid-body kinematics, local basis, speeds & smoothed G-forces
-    this.syncChassisTransformToState(state, dt, false);
+    // 5. Read back rigid-body kinematics, single-hull contact projection, net verticalG & G-forces
+    this.syncChassisTransformToState(state, vehicle, dt, false);
 
-    // 6. Cast 4 downward wheel rays (filtering out chassis body & guardrail walls)
+    // 6. Cast 4 pooled downward wheel rays (filtering out chassis body & guardrail walls)
     this.castWheelRays(state, vehicle, dt, false);
   }
 
   private syncChassisTransformToState(
     state: IVehicleRuntimeState,
+    vehicle: ICompiledVehicle,
     dt: number,
     isReset: boolean
   ): void {
     const body = this.chassisBody;
-    if (!body) return;
+    const world = this.world;
+    if (!body || !world) return;
 
     const pos = body.translation();
     const rot = body.rotation();
@@ -537,64 +551,202 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
     if (isReset) {
       state.longitudinalG = 0;
       state.lateralG = 0;
+      state.verticalG = 0;
       this.prevLinvel.x = linvel.x;
       this.prevLinvel.y = linvel.y;
       this.prevLinvel.z = linvel.z;
       return;
     }
 
-    // Impact pulse detection & car-local 10-zone progressive damage
-    if (this.impactCooldownS > 0) {
-      this.impactCooldownS = Math.max(0, this.impactCooldownS - dt);
+    // ------------------------------------------------------------------
+    // Single-Hull Contact-Point Projection & Normal-Impulse Wall-Scrape Filter (03_SPEC §3)
+    // ------------------------------------------------------------------
+    if (this.scrapeAudioCooldownS > 0) {
+      this.scrapeAudioCooldownS = Math.max(0, this.scrapeAudioCooldownS - dt);
     }
+
     const unexpectedDv: Vec3 = {
       x: linvel.x - this.prevLinvel.x - this.expectedDeltaV.x,
       y: linvel.y - this.prevLinvel.y - this.expectedDeltaV.y,
       z: linvel.z - this.prevLinvel.z - this.expectedDeltaV.z,
     };
-    const horizImpactDv = Math.hypot(unexpectedDv.x, unexpectedDv.z);
-    if (horizImpactDv > 1.35 && this.impactCooldownS <= 0) {
-      const intensity01 = clamp((horizImpactDv - 1.35) / 14.0, 0.08, 1.0);
-      const invDv = 1 / Math.max(1e-4, Math.hypot(unexpectedDv.x, unexpectedDv.y, unexpectedDv.z));
-      const worldDir: Vec3 = {
-        x: unexpectedDv.x * invDv,
-        y: unexpectedDv.y * invDv,
-        z: unexpectedDv.z * invDv,
+
+    const massKg = Math.max(550, this.appliedMassKg);
+    const hull = vehicle.collisionHull;
+    const simTimeS = state.simTimeMs * 0.001;
+
+    let hasManifold = false;
+    let manifoldNormalImpulseNs = 0;
+    let weightSum = 0;
+    let avgPtX = 0;
+    let avgPtY = 0;
+    let avgPtZ = 0;
+    let avgNormX = 0;
+    let avgNormY = 0;
+    let avgNormZ = 0;
+
+    const chassisCol = this.chassisCollider;
+    if (chassisCol) {
+      world.contactPairsWith(chassisCol, (otherCollider) => {
+        if (otherCollider.isSensor()) return;
+        world.contactPair(chassisCol, otherCollider, (manifold, flipped) => {
+          const nContacts = manifold.numContacts();
+          if (nContacts <= 0) return;
+
+          const n = manifold.normal();
+          const nSign = flipped ? -1 : 1;
+          const nx = n.x * nSign;
+          const ny = n.y * nSign;
+          const nz = n.z * nSign;
+
+          for (let c = 0; c < nContacts; c++) {
+            const jn = Math.max(0, manifold.contactImpulse(c));
+            const localPt = flipped ? manifold.localContactPoint2(c) : manifold.localContactPoint1(c);
+            hasManifold = true;
+            manifoldNormalImpulseNs += jn;
+            const w = jn > 1e-3 ? jn : 1.0;
+            if (localPt) {
+              avgPtX += (localPt.x + hull.localOffset.x) * w;
+              avgPtY += (localPt.y + hull.localOffset.y) * w;
+              avgPtZ += (localPt.z + hull.localOffset.z) * w;
+            }
+            avgNormX += nx * w;
+            avgNormY += ny * w;
+            avgNormZ += nz * w;
+            weightSum += w;
+          }
+        });
+      });
+    }
+
+    let resolvedNormalImpulseNs = 0;
+    let contactLocalPoint: Vec3 | null = null;
+    let localDirection: Vec3 | null = null;
+
+    if (hasManifold && weightSum > 0) {
+      const invW = 1 / weightSum;
+      contactLocalPoint = {
+        x: avgPtX * invW,
+        y: avgPtY * invW,
+        z: avgPtZ * invW,
       };
-      // Car-local direction: +X left (-rightWorld), +Y up, +Z forward
-      const localDirection: Vec3 = {
-        x: -dot(worldDir, state.rightWorld),
-        y: dot(worldDir, state.upWorld),
-        z: dot(worldDir, state.forwardWorld),
-      };
-      const classified = classifyImpactDamageZone(localDirection);
-      const damageAdd = intensity01 * 0.28 * this.balanceConfig.physics_bias.impact_damage_mult;
-      state.damageZones[classified.zoneIndex] = clamp(
-        state.damageZones[classified.zoneIndex] + damageAdd,
-        0,
-        1
-      );
-      if (classified.secondaryIndex !== undefined && intensity01 > 0.35) {
-        state.damageZones[classified.secondaryIndex] = clamp(
-          state.damageZones[classified.secondaryIndex] + damageAdd * 0.45,
-          0,
-          1
-        );
+      const nLen = Math.hypot(avgNormX, avgNormY, avgNormZ);
+      const worldNormal: Vec3 =
+        nLen > 1e-4
+          ? { x: avgNormX / nLen, y: avgNormY / nLen, z: avgNormZ / nLen }
+          : { x: 0, y: 1, z: 0 };
+
+      // Strict normal-impulse projection: tangential wall-scrape friction is orthogonal to worldNormal -> 0
+      const dvNormalProjNs = Math.abs(dot(unexpectedDv, worldNormal)) * massKg;
+      resolvedNormalImpulseNs = Math.max(manifoldNormalImpulseNs, dvNormalProjNs);
+
+      const dvMag = Math.hypot(unexpectedDv.x, unexpectedDv.y, unexpectedDv.z);
+      if (dvMag > 1e-4) {
+        const invDv = 1 / dvMag;
+        const worldDir: Vec3 = {
+          x: unexpectedDv.x * invDv,
+          y: unexpectedDv.y * invDv,
+          z: unexpectedDv.z * invDv,
+        };
+        localDirection = {
+          x: -dot(worldDir, state.rightWorld),
+          y: dot(worldDir, state.upWorld),
+          z: dot(worldDir, state.forwardWorld),
+        };
+      } else {
+        localDirection = {
+          x: -dot(worldNormal, state.rightWorld),
+          y: dot(worldNormal, state.upWorld),
+          z: dot(worldNormal, state.forwardWorld),
+        };
       }
+    } else {
+      // CCD single-step bounce fallback (when body separates before end of step)
+      const horizImpactDv = Math.hypot(unexpectedDv.x, unexpectedDv.z);
+      const horizImpulseNs = horizImpactDv * massKg;
+      if (horizImpulseNs > DAMAGE_NORMAL_IMPULSE_MIN_NS) {
+        const dvMag = Math.hypot(unexpectedDv.x, unexpectedDv.y, unexpectedDv.z);
+        const invDv = 1 / Math.max(1e-4, dvMag);
+        const worldDir: Vec3 = {
+          x: unexpectedDv.x * invDv,
+          y: unexpectedDv.y * invDv,
+          z: unexpectedDv.z * invDv,
+        };
+        localDirection = {
+          x: -dot(worldDir, state.rightWorld),
+          y: dot(worldDir, state.upWorld),
+          z: dot(worldDir, state.forwardWorld),
+        };
+        // Project impulse direction back onto the single hull surface
+        contactLocalPoint = {
+          x: -localDirection.x * hull.halfExtents.x,
+          y: hull.localOffset.y,
+          z: -localDirection.z * hull.halfExtents.z,
+        };
+        resolvedNormalImpulseNs = horizImpulseNs;
+      }
+    }
+
+    if (contactLocalPoint && localDirection && resolvedNormalImpulseNs > DAMAGE_NORMAL_IMPULSE_MIN_NS) {
+      const dmgResult = applyNormalImpulseDamage(
+        state,
+        contactLocalPoint,
+        resolvedNormalImpulseNs,
+        hull.halfExtents,
+        simTimeS,
+        this.balanceConfig.physics_bias.impact_damage_mult,
+        vehicle,
+        this.ctx?.events,
+        localDirection
+      );
+
+      if (dmgResult.applied) {
+        this.impactSeq++;
+        // Guarantee real structural impacts (>3500 N·s) report >= 0.25 intensity for wall_skip & FX
+        const pulseIntensity = clamp(
+          0.25 + ((resolvedNormalImpulseNs - DAMAGE_NORMAL_IMPULSE_MIN_NS) / 20000) * 0.75,
+          0.25,
+          1.0
+        );
+        const pulse: IVehicleImpactPulse = {
+          seq: this.impactSeq,
+          tick: state.simTick,
+          intensity01: pulseIntensity,
+          impulseNs: Math.round(resolvedNormalImpulseNs),
+          localDirection,
+          zone: dmgResult.zone,
+        };
+        state.lastImpact = pulse;
+        this.ctx?.events.emit('vehicle:impact', pulse);
+      }
+    } else if (
+      contactLocalPoint &&
+      localDirection &&
+      resolvedNormalImpulseNs > 1500 &&
+      this.scrapeAudioCooldownS <= 0
+    ) {
+      // Minor wall touch (< 3500 N·s): zero structural damage (wall-scrape filter), soft audio cue only
+      const projected = projectHullContactToDamageZone(contactLocalPoint, hull.halfExtents, localDirection);
       this.impactSeq++;
-      this.impactCooldownS = 0.16;
+      this.scrapeAudioCooldownS = 0.22;
       const pulse: IVehicleImpactPulse = {
         seq: this.impactSeq,
         tick: state.simTick,
-        intensity01,
-        impulseNs: Math.round(horizImpactDv * Math.max(550, this.appliedMassKg)),
+        intensity01: clamp((resolvedNormalImpulseNs - 1500) / 12000, 0.05, 0.18),
+        impulseNs: Math.round(resolvedNormalImpulseNs),
         localDirection,
-        zone: classified.zone,
+        zone: projected.zone,
       };
       state.lastImpact = pulse;
       this.ctx?.events.emit('vehicle:impact', pulse);
     }
 
+    // Keep damageSeverity synced every tick
+    syncDamageBandAndCookedState(state, vehicle, this.ctx?.events);
+
+    // ------------------------------------------------------------------
+    // Kinematics G-Forces (verticalG = NET vertical G excluding 1g static gravity)
+    // ------------------------------------------------------------------
     const invDt = dt > 1e-6 ? 1 / dt : 120;
     const accelWorld: Vec3 = {
       x: (linvel.x - this.prevLinvel.x) * invDt,
@@ -604,10 +756,14 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
 
     const rawLongG = clamp(dot(accelWorld, state.forwardWorld) / 9.81, -4.5, 4.5);
     const rawLatG = clamp(dot(accelWorld, state.rightWorld) / 9.81, -4.5, 4.5);
+    // accelWorld is purely dv/dt (0 at rest on flat ground), so dot(accelWorld, upWorld)/9.81
+    // is strictly NET vertical G excluding static 1g gravity (07_SPEC §1).
+    const rawVertG = clamp(dot(accelWorld, state.upWorld) / 9.81, -4.5, 4.5);
     const gSmooth = 1 - Math.exp(-dt * 14);
 
     state.longitudinalG += (rawLongG - state.longitudinalG) * gSmooth;
     state.lateralG += (rawLatG - state.lateralG) * gSmooth;
+    state.verticalG += (rawVertG - state.verticalG) * gSmooth;
 
     this.prevLinvel.x = linvel.x;
     this.prevLinvel.y = linvel.y;
@@ -622,21 +778,22 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
   ): void {
     const world = this.world;
     const body = this.chassisBody;
-    if (!world || !body) return;
+    const rays = this.wheelRays;
+    if (!world || !body || !rays) return;
 
-    const rayDir: Vec3 = {
-      x: -state.upWorld.x,
-      y: -state.upWorld.y,
-      z: -state.upWorld.z,
-    };
-    const worldCom = localToWorld(state, vehicle.cgPositionLocal);
+    const rayDirX = -state.upWorld.x;
+    const rayDirY = -state.upWorld.y;
+    const rayDirZ = -state.upWorld.z;
+
+    localToWorldInto(
+      state,
+      vehicle.cgPositionLocal.x,
+      vehicle.cgPositionLocal.y,
+      vehicle.cgPositionLocal.z,
+      this.scratchComWorld
+    );
     const invDt = dt > 1e-6 ? 1 / dt : 120;
-
-    const wallHandle = this.wallColliderHandle;
-    const filterPredicate =
-      wallHandle !== null
-        ? (col: RAPIER.Collider) => col.handle !== wallHandle
-        : undefined;
+    const filterPredicate = this.rayFilterPredicate;
 
     for (let i = 0; i < 4; i++) {
       const w = state.wheels[i];
@@ -647,16 +804,18 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
       const lMin = Math.max(0.11, lStatic - BUMP_TRAVEL_M);
       const maxRayDist = lMax + wheelRadius;
 
-      // Strut top mount chosen so at static equilibrium (L = lStatic), wheel hub sits at y = wheelRadius
-      // and chassis local origin rests at y = (rideHeightMm - 75) / 1000 matching chassis.json.
       const anchor = vehicle.wheelPositionsLocal[i];
-      const rayOrigin = localToWorld(state, {
-        x: anchor.x,
-        y: wheelRadius + NOMINAL_RIDE_REST_M,
-        z: anchor.z,
-      });
+      localToWorldInto(state, anchor.x, wheelRadius + NOMINAL_RIDE_REST_M, anchor.z, this.scratchRayOrigin);
 
-      const ray = new RAPIER.Ray(rayOrigin, rayDir);
+      // Mutate pooled RAPIER.Ray in place (zero per-tick heap allocations)
+      const ray = rays[i];
+      ray.origin.x = this.scratchRayOrigin.x;
+      ray.origin.y = this.scratchRayOrigin.y;
+      ray.origin.z = this.scratchRayOrigin.z;
+      ray.dir.x = rayDirX;
+      ray.dir.y = rayDirY;
+      ray.dir.z = rayDirZ;
+
       const hit = world.castRayAndGetNormal(
         ray,
         maxRayDist,
@@ -669,7 +828,9 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
       );
 
       let validHit = false;
-      let hitNormal: Vec3 = { ...state.upWorld };
+      let hitNormX = state.upWorld.x;
+      let hitNormY = state.upWorld.y;
+      let hitNormZ = state.upWorld.z;
       let hitDist = maxRayDist;
 
       if (hit !== null && hit.timeOfImpact >= 0 && hit.timeOfImpact <= maxRayDist) {
@@ -689,7 +850,9 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
           if (align >= 0.35) {
             validHit = true;
             hitDist = hit.timeOfImpact;
-            hitNormal = { x: nx, y: ny, z: nz };
+            hitNormX = nx;
+            hitNormY = ny;
+            hitNormZ = nz;
           }
         }
       }
@@ -705,19 +868,14 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
           const rawVel = (compressionM - this.prevWheelCompression[i]) * invDt;
           compVel = clamp(w.compressionVelocityMs * 0.35 + rawVel * 0.65, -4.5, 4.5);
         } else if (!isReset) {
-          // First frame landing: estimate vertical closure rate from chassis point velocity (prevents spike)
-          const rAnchor: Vec3 = {
-            x: rayOrigin.x - worldCom.x,
-            y: rayOrigin.y - worldCom.y,
-            z: rayOrigin.z - worldCom.z,
-          };
-          const rotV = cross(state.angularVelocityWorld, rAnchor);
-          const pointVel: Vec3 = {
-            x: state.linearVelocityWorld.x + rotV.x,
-            y: state.linearVelocityWorld.y + rotV.y,
-            z: state.linearVelocityWorld.z + rotV.z,
-          };
-          compVel = clamp(-dot(pointVel, hitNormal), -4.5, 4.5);
+          const rx = this.scratchRayOrigin.x - this.scratchComWorld.x;
+          const ry = this.scratchRayOrigin.y - this.scratchComWorld.y;
+          const rz = this.scratchRayOrigin.z - this.scratchComWorld.z;
+          const rotV = cross(state.angularVelocityWorld, { x: rx, y: ry, z: rz });
+          const pvX = state.linearVelocityWorld.x + rotV.x;
+          const pvY = state.linearVelocityWorld.y + rotV.y;
+          const pvZ = state.linearVelocityWorld.z + rotV.z;
+          compVel = clamp(-(pvX * hitNormX + pvY * hitNormY + pvZ * hitNormZ), -4.5, 4.5);
         }
 
         w.grounded = true;
@@ -726,20 +884,18 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
         w.compressionM = compressionM;
         w.compressionVelocityMs = compVel;
 
-        w.contactPointWorld.x = rayOrigin.x + rayDir.x * hitDist;
-        w.contactPointWorld.y = rayOrigin.y + rayDir.y * hitDist;
-        w.contactPointWorld.z = rayOrigin.z + rayDir.z * hitDist;
+        w.contactPointWorld.x = this.scratchRayOrigin.x + rayDirX * hitDist;
+        w.contactPointWorld.y = this.scratchRayOrigin.y + rayDirY * hitDist;
+        w.contactPointWorld.z = this.scratchRayOrigin.z + rayDirZ * hitDist;
 
-        w.contactNormalWorld.x = hitNormal.x;
-        w.contactNormalWorld.y = hitNormal.y;
-        w.contactNormalWorld.z = hitNormal.z;
+        w.contactNormalWorld.x = hitNormX;
+        w.contactNormalWorld.y = hitNormY;
+        w.contactNormalWorld.z = hitNormZ;
 
-        // Wheel hub center in world space (= contactPoint + upWorld * wheelRadius when not clamped)
-        w.worldPosition.x = rayOrigin.x + rayDir.x * suspLen;
-        w.worldPosition.y = rayOrigin.y + rayDir.y * suspLen;
-        w.worldPosition.z = rayOrigin.z + rayDir.z * suspLen;
+        w.worldPosition.x = this.scratchRayOrigin.x + rayDirX * suspLen;
+        w.worldPosition.y = this.scratchRayOrigin.y + rayDirY * suspLen;
+        w.worldPosition.z = this.scratchRayOrigin.z + rayDirZ * suspLen;
 
-        // Tag surface type from track trimesh triangleSurfaces (0=tarmac, 1=kerb, 2=grass)
         if (
           this.roadColliderHandle !== null &&
           hit.collider.handle === this.roadColliderHandle &&
@@ -759,7 +915,6 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
         this.prevWheelCompression[i] = compressionM;
         this.prevWheelGrounded[i] = true;
       } else {
-        // Airborne wheel at full droop
         w.grounded = false;
         w.bottomedOut = false;
         w.surface = 'tarmac';
@@ -771,13 +926,13 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
         w.contactNormalWorld.y = state.upWorld.y;
         w.contactNormalWorld.z = state.upWorld.z;
 
-        w.contactPointWorld.x = rayOrigin.x + rayDir.x * maxRayDist;
-        w.contactPointWorld.y = rayOrigin.y + rayDir.y * maxRayDist;
-        w.contactPointWorld.z = rayOrigin.z + rayDir.z * maxRayDist;
+        w.contactPointWorld.x = this.scratchRayOrigin.x + rayDirX * maxRayDist;
+        w.contactPointWorld.y = this.scratchRayOrigin.y + rayDirY * maxRayDist;
+        w.contactPointWorld.z = this.scratchRayOrigin.z + rayDirZ * maxRayDist;
 
-        w.worldPosition.x = rayOrigin.x + rayDir.x * lMax;
-        w.worldPosition.y = rayOrigin.y + rayDir.y * lMax;
-        w.worldPosition.z = rayOrigin.z + rayDir.z * lMax;
+        w.worldPosition.x = this.scratchRayOrigin.x + rayDirX * lMax;
+        w.worldPosition.y = this.scratchRayOrigin.y + rayDirY * lMax;
+        w.worldPosition.z = this.scratchRayOrigin.z + rayDirZ * lMax;
 
         this.prevWheelCompression[i] = 0;
         this.prevWheelGrounded[i] = false;
@@ -797,12 +952,13 @@ export class PhysicsRapierPlugin implements IModulusPlugin {
     this.unsubReset?.();
     this.unsubReset = null;
 
+    this.wheelRays = null;
+    this.rayFilterPredicate = undefined;
     this.roadCollider = null;
     this.wallCollider = null;
     this.fallbackGroundCollider = null;
     this.chassisCollider = null;
     this.chassisBody = null;
-    this.triangleSurfaces = null;
 
     if (this.world) {
       this.world.free();

@@ -1,5 +1,6 @@
 import {
   DEFAULT_BALANCE_CONFIG,
+  type DamageSeverity,
   type ICompiledVehicle,
   type IEngineContext,
   type IGlobalBalanceConfig,
@@ -9,7 +10,7 @@ import {
   type Vec3,
 } from '../../core/types';
 
-const AIR_DENSITY_KG_M3 = 1.225;
+export const AIR_DENSITY_KG_M3 = 1.225;
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -27,9 +28,60 @@ function localToWorld(state: IVehicleRuntimeState, local: Vec3): Vec3 {
   };
 }
 
+export interface IStraightAeroForces {
+  dragForceN: number;
+  downforceFrontN: number;
+  downforceRearN: number;
+  downforceTotalN: number;
+}
+
+/**
+ * Shared straight-line aerodynamics math used 1:1 by both the 120Hz AerodynamicsPlugin
+ * and the <2ms 1D Micro-Bench (`src/core/math/microBench.ts`).
+ */
+export function computeStraightLineAeroForces(
+  speedMs: number,
+  frontalAreaM2: number,
+  dragCoefficientCd: number,
+  liftCoefficientFrontCl: number,
+  liftCoefficientRearCl: number,
+  dragBias: number,
+  downforceBias: number,
+  out?: IStraightAeroForces
+): IStraightAeroForces {
+  const res = out ?? { dragForceN: 0, downforceFrontN: 0, downforceRearN: 0, downforceTotalN: 0 };
+  if (speedMs < 0.25) {
+    res.dragForceN = 0;
+    res.downforceFrontN = 0;
+    res.downforceRearN = 0;
+    res.downforceTotalN = 0;
+    return res;
+  }
+  const q = 0.5 * AIR_DENSITY_KG_M3 * speedMs * speedMs * frontalAreaM2;
+  const downforceFrontN = q * liftCoefficientFrontCl * downforceBias;
+  const downforceRearN = q * liftCoefficientRearCl * downforceBias;
+  res.dragForceN = q * dragCoefficientCd * dragBias;
+  res.downforceFrontN = downforceFrontN;
+  res.downforceRearN = downforceRearN;
+  res.downforceTotalN = downforceFrontN + downforceRearN;
+  return res;
+}
+
+/**
+ * Computes Phase 1 Hurt/Limping aerodynamic downforce multiplier (03_SPEC §3):
+ * - healthy: 1.00
+ * - hurt:    0.75 (-25% aero)
+ * - limping/cooked: 0.70 (at least -25% aero)
+ */
+export function getAeroDamageMultiplier(severity: DamageSeverity): number {
+  if (severity === 'hurt') return 0.75;
+  if (severity === 'limping' || severity === 'cooked') return 0.70;
+  return 1.0;
+}
+
 export class AerodynamicsPlugin implements IModulusPlugin {
   public readonly id = 'aerodynamics';
-  public readonly version = '1.0.0';
+  public readonly version = '2.0.0';
   public readonly priority = 50;
 
   private ctx: IEngineContext | null = null;
@@ -126,8 +178,10 @@ export class AerodynamicsPlugin implements IModulusPlugin {
     const wingCl = Math.max(0, vehicle.liftCoefficientRearCl - diffuserCl);
     const effectiveRearCl = wingCl + diffuserCl * diffuserEfficiency;
 
-    const frontAeroHealth = 1 - clamp(state.damageZones[4] ?? 0, 0, 1) * 0.45;
-    const rearAeroHealth = 1 - clamp(state.damageZones[5] ?? 0, 0, 1) * 0.45;
+    // Phase 1 Hurt/Limping aero degradation (-25% in hurt, -30% in limping) + minor localized damage taper
+    const bandAeroMult = getAeroDamageMultiplier(state.damageSeverity);
+    const frontAeroHealth = bandAeroMult * (1 - clamp(state.damageZones[4] ?? 0, 0, 1) * 0.15);
+    const rearAeroHealth = bandAeroMult * (1 - clamp(state.damageZones[5] ?? 0, 0, 1) * 0.15);
     const downforceFrontN = qDown * vehicle.liftCoefficientFrontCl * downforceBias * frontAeroHealth;
     const downforceRearN = qDown * effectiveRearCl * downforceBias * rearAeroHealth;
     const downforceTotalN = downforceFrontN + downforceRearN;

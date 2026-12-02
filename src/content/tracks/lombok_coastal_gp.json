@@ -1,0 +1,249 @@
+{
+  "id": "lombok_coastal_gp",
+  "trackVersion": "v2.0.0",
+  "name": "Lombok Coastal GP",
+  "country": "Indonesia",
+  "description": "Sun-drenched FIA-grade coastal grand prix circuit with a 16 m F1 grid straight, forgiving 6 m runoffs, fast seaside esses, and heavy Turn 1 braking.",
+  "difficultyStars": 1,
+  "difficulty": "Beginner",
+  "kerbWidthM": 1.2,
+  "runoffWidthM": 6,
+  "barrierProfile": "f1_wall",
+  "propCadenceM": 25,
+  "courseTags": [
+    "race"
+  ],
+  "suggestedLaps": 3,
+  "ambientTempC": 34,
+  "trackTempC": 45,
+  "defaultWidthM": 14.5,
+  "skyZenithHex": "#0EA5E9",
+  "skyHorizonHex": "#E0F2FE",
+  "sunColorHex": "#FFF7ED",
+  "groundColorHex": "#5B8A3C",
+  "treeDensity": 0.45,
+  "rockDensity": 0.25,
+  "closed": true,
+  "sectorFractions": [
+    0.34,
+    0.68
+  ],
+  "sectors": [
+    {
+      "index": 0,
+      "name": "S1 · Mandalika Straight & T1",
+      "startT": 0,
+      "endT": 0.34,
+      "surface": "tarmac"
+    },
+    {
+      "index": 1,
+      "name": "S2 · Coastal Esses",
+      "startT": 0.34,
+      "endT": 0.68,
+      "surface": "tarmac"
+    },
+    {
+      "index": 2,
+      "name": "S3 · Lagoon Stadium",
+      "startT": 0.68,
+      "endT": 1,
+      "surface": "tarmac"
+    }
+  ],
+  "passingZones": [
+    {
+      "id": "main_straight",
+      "name": "Main Grid Straight",
+      "startT": 0.96,
+      "endT": 0.08
+    },
+    {
+      "id": "back_straight",
+      "name": "Coastal Back Straight",
+      "startT": 0.52,
+      "endT": 0.57
+    }
+  ],
+  "widthZones": [
+    {
+      "startT": 0.93,
+      "endT": 0.07,
+      "widthM": 16
+    }
+  ],
+  "controlPoints": [
+    {
+      "x": 0,
+      "y": 0.07,
+      "z": 0,
+      "bankDeg": 0,
+      "widthM": 16
+    },
+    {
+      "x": 0,
+      "y": 0.07,
+      "z": 282.55,
+      "bankDeg": 0,
+      "widthM": 16
+    },
+    {
+      "x": 0,
+      "y": 0.07,
+      "z": 565.11,
+      "bankDeg": 0,
+      "widthM": 15
+    },
+    {
+      "x": 83.48,
+      "y": 1.06,
+      "z": 719.23,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": 250.44,
+      "y": 3.05,
+      "z": 764.18,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 410.99,
+      "y": 6.02,
+      "z": 699.96,
+      "bankDeg": 1
+    },
+    {
+      "x": 552.26,
+      "y": 8.99,
+      "z": 777.02,
+      "bankDeg": -3,
+      "kerbLeft": true
+    },
+    {
+      "x": 725.65,
+      "y": 11.97,
+      "z": 744.91,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": 860.5,
+      "y": 14.94,
+      "z": 597.21,
+      "bankDeg": 4,
+      "kerbRight": true
+    },
+    {
+      "x": 892.61,
+      "y": 17.91,
+      "z": 404.56,
+      "bankDeg": 4,
+      "kerbRight": true
+    },
+    {
+      "x": 789.86,
+      "y": 16.92,
+      "z": 237.6,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": 635.74,
+      "y": 13.95,
+      "z": 179.81,
+      "bankDeg": -3,
+      "kerbLeft": true
+    },
+    {
+      "x": 571.53,
+      "y": 11.97,
+      "z": 32.11,
+      "bankDeg": -2,
+      "kerbLeft": true
+    },
+    {
+      "x": 629.32,
+      "y": 9.98,
+      "z": -186.23,
+      "bankDeg": 0
+    },
+    {
+      "x": 674.27,
+      "y": 8,
+      "z": -417.41,
+      "bankDeg": 0
+    },
+    {
+      "x": 622.9,
+      "y": 7.01,
+      "z": -603.64,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 462.36,
+      "y": 6.02,
+      "z": -667.85,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 321.08,
+      "y": 7.01,
+      "z": -571.53,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": 269.71,
+      "y": 8,
+      "z": -404.56,
+      "bankDeg": -2,
+      "kerbLeft": true
+    },
+    {
+      "x": 147.7,
+      "y": 6.02,
+      "z": -340.35,
+      "bankDeg": -3,
+      "kerbLeft": true
+    },
+    {
+      "x": 19.26,
+      "y": 4.04,
+      "z": -430.25,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": -102.75,
+      "y": 2.06,
+      "z": -513.73,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": -166.96,
+      "y": 1.06,
+      "z": -378.88,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": -70.64,
+      "y": 0.07,
+      "z": -224.76,
+      "bankDeg": 1,
+      "widthM": 15.5
+    },
+    {
+      "x": 0,
+      "y": 0.07,
+      "z": -115.59,
+      "bankDeg": 0,
+      "widthM": 16
+    }
+  ]
+}

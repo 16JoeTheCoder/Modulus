@@ -1,4 +1,8 @@
-import type { IRulesetVersionKey, ITrackVersionMeta } from '../contracts/simulation';
+import type {
+  IRulesetVersionKey,
+  ITrackVersionMeta,
+  LeaderboardBuildClass,
+} from '../contracts/simulation';
 import type { IStoredPersonalBest, ITimeTrialReplayBundle } from './types';
 
 const GHOST_IDB_NAME = 'modulus_ghosts_db';
@@ -9,22 +13,30 @@ const STORE_FRIEND_CACHE = 'friend_ghosts';
 /**
  * Builds the canonical comparison partition key for Time Trial personal bests & ghosts.
  * Partitions strictly by trackId, trackVersion, physicsVersion, rulesetVersion,
- * balanceVersionId, weatherKey, assistPreset, and transmissionMode.
+ * balanceVersionId, normalized weatherKey ('dry'), assistPreset, transmissionMode,
+ * and optional buildClass ('oe_stock' | 'modified').
  */
 export function makeReplayPartitionKey(
   track: Pick<ITrackVersionMeta, 'trackId' | 'trackVersion'>,
-  ruleset: IRulesetVersionKey
+  ruleset: IRulesetVersionKey,
+  buildClass?: LeaderboardBuildClass
 ): string {
-  return [
+  const weatherKey =
+    !ruleset.weatherKey || ruleset.weatherKey === 'clear_dry' ? 'dry' : ruleset.weatherKey;
+  const parts = [
     track.trackId,
     track.trackVersion,
     ruleset.physicsVersion,
     ruleset.rulesetVersion,
     ruleset.balanceVersionId,
-    ruleset.weatherKey,
+    weatherKey,
     ruleset.assistPreset,
     ruleset.transmissionMode,
-  ].join('::');
+  ];
+  if (buildClass) {
+    parts.push(buildClass);
+  }
+  return parts.join('::');
 }
 
 /**
@@ -109,7 +121,11 @@ export class GhostStorage {
   public async savePersonalBestIfFaster(
     bundle: ITimeTrialReplayBundle
   ): Promise<{ improved: boolean; partitionKey: string; previousBestMs: number | null }> {
-    const partitionKey = makeReplayPartitionKey(bundle.header.track, bundle.header.ruleset);
+    const partitionKey = makeReplayPartitionKey(
+      bundle.header.track,
+      bundle.header.ruleset,
+      bundle.header.buildMeta.buildClass
+    );
     const existing = await this.getPersonalBest(partitionKey);
     const previousBestMs = existing?.bundle.header.lapTimeMs ?? null;
 

@@ -1,5 +1,12 @@
+import { CHASSIS_BY_ID, CHASSIS_CATALOG, createFactoryBuild } from '../content';
 import type { ModulusEngine } from '../core/Engine';
-import type { CameraPreset, ICompiledVehicle, IEngineContext, ITrackSplineSchema } from '../core/types';
+import type {
+  CameraPreset,
+  ICompiledVehicle,
+  IEngineContext,
+  ITrackSplineSchema,
+  PartModuleCategory,
+} from '../core/types';
 import {
   CURRENT_BUILD_SCHEMA_VERSION,
   CURRENT_PHYSICS_VERSION,
@@ -8,6 +15,7 @@ import {
   normalizeBuildSchemaVersion,
   normalizeTrackVersion,
   type AssistPreset,
+  type ControlSettings,
   type DamageZoneTuple,
   type ILapFinishedEvent,
   type ILapInvalidatedEvent,
@@ -16,16 +24,12 @@ import {
   type IVehicleStateSnapshot,
   type IWheelStateSnapshot,
   type ReverseState,
+  type SessionMode,
   type TransmissionMode,
   type Vec3,
 } from '../contracts/simulation';
 import type { ExtendedCameraPreset, KeyBindingsConfig } from './settingsStore';
 
-/**
- * Optional Phase-2 physics/courses engine extensions (confirmed in swarm #16).
- * Using this bridge keeps `lane/cockpit` compiling cleanly both before and after
- * `lane/physics` and `lane/courses` merge into `main`, with zero conflicts on `Engine.ts`.
- */
 interface IExtendedEngineApi {
   getVehicleSnapshot?: (vehicleId?: string) => IVehicleStateSnapshot;
   setSimulationPaused?: (paused: boolean) => void;
@@ -34,8 +38,11 @@ interface IExtendedEngineApi {
   getDrivingAssists?: () => { transmissionMode: TransmissionMode; assistPreset: AssistPreset };
   setKeyBindings?: (partial: Partial<KeyBindingsConfig>) => void;
   getKeyBindings?: () => KeyBindingsConfig;
-  setSessionMode?: (mode: import('../contracts/simulation').SessionMode) => void;
-  getSessionMode?: () => import('../contracts/simulation').SessionMode;
+  setControlSettings?: (patch: Partial<ControlSettings>) => void;
+  getControlSettings?: () => ControlSettings;
+  restoreOeBuild?: (chassisId?: string) => ICompiledVehicle;
+  setSessionMode?: (mode: SessionMode) => void;
+  getSessionMode?: () => SessionMode;
   onFixedStep?: (
     listener: (
       tick: number,
@@ -77,7 +84,6 @@ export function getCockpitAnchors(compiled: ICompiledVehicle): {
     };
   }
 
-  // Fallback anchors matching locked Apex LHD coordinates (#16) and legacy chassis silhouettes
   if (compiled.bodyStyle === 'prototype') {
     return {
       cockpitEyeLocal: { x: 0, y: 0.92, z: 0.02 },
@@ -87,15 +93,15 @@ export function getCockpitAnchors(compiled: ICompiledVehicle): {
   }
   if (compiled.bodyStyle === 'wedge') {
     return {
-      cockpitEyeLocal: { x: 0.30, y: 0.98, z: -0.04 },
-      steeringWheelLocal: { x: 0.30, y: 0.78, z: 0.40 },
+      cockpitEyeLocal: { x: 0.3, y: 0.98, z: -0.04 },
+      steeringWheelLocal: { x: 0.3, y: 0.78, z: 0.4 },
       hoodCamLocal: { x: 0, y: 1.02, z: 0.72 },
     };
   }
   return {
     cockpitEyeLocal: { x: 0.34, y: 1.06, z: -0.08 },
     steeringWheelLocal: { x: 0.34, y: 0.84, z: 0.38 },
-    hoodCamLocal: { x: 0, y: 1.10, z: 0.72 },
+    hoodCamLocal: { x: 0, y: 1.1, z: 0.72 },
   };
 }
 
@@ -117,7 +123,7 @@ export function getCameraPresetSafe(ctx: Pick<IEngineContext, 'getCameraPreset'>
   if (raw === 'cockpit' || raw === 'hood' || raw === 'chase' || raw === 'orbit') {
     return raw;
   }
-  return 'cockpit';
+  return 'chase';
 }
 
 export function setCameraPresetSafe(
@@ -158,10 +164,47 @@ export function syncKeyBindingsToEngine(
   ext.setKeyBindings?.(keyBindings);
 }
 
-export function setSessionModeSafe(
+export function syncControlSettingsToEngine(
   engine: ModulusEngine,
-  mode: import('../contracts/simulation').SessionMode
+  settings: ControlSettings
 ): void {
+  const ext = engine as unknown as IExtendedEngineApi;
+  ext.setControlSettings?.(settings);
+  engine.events.emit('controls:changed', { settings });
+}
+
+export function emitHighlightModule(
+  engine: ModulusEngine,
+  module: PartModuleCategory | null
+): void {
+  engine.setLabOverlayOptions({ highlightedModule: module });
+  engine.events.emit('lab:highlight-module', { module });
+  engine.events.emit('lab:highlightModule', { module });
+}
+
+export function restoreOeBuildSafe(
+  engine: ModulusEngine,
+  chassisId?: string
+): ICompiledVehicle {
+  const ext = engine as unknown as IExtendedEngineApi;
+  if (typeof ext.restoreOeBuild === 'function') {
+    const compiled = ext.restoreOeBuild(chassisId);
+    engine.events.emit('lab:restore-oe', { chassisId: compiled.build.chassisId, build: compiled.build });
+    engine.events.emit('lab:restoreOe', { chassisId: compiled.build.chassisId, build: compiled.build });
+    return compiled;
+  }
+
+  const current = engine.getCompiledVehicle().build;
+  const targetChassisId = chassisId ?? current.chassisId;
+  const chassis = CHASSIS_BY_ID.get(targetChassisId) ?? CHASSIS_CATALOG[0];
+  const oeBuild = createFactoryBuild(chassis, current.id);
+  const compiled = engine.updateBuild(oeBuild);
+  engine.events.emit('lab:restore-oe', { chassisId: chassis.id, build: oeBuild });
+  engine.events.emit('lab:restoreOe', { chassisId: chassis.id, build: oeBuild });
+  return compiled;
+}
+
+export function setSessionModeSafe(engine: ModulusEngine, mode: SessionMode): void {
   const ext = engine as unknown as IExtendedEngineApi;
   ext.setSessionMode?.(mode);
   if (typeof window !== 'undefined') {
@@ -215,7 +258,7 @@ export function subscribeGhostHudState(
 
 /**
  * Reads the official contract `IVehicleStateSnapshot` from `engine.getVehicleSnapshot()` when
- * available, or synthesizes a full snapshot from legacy `getRuntimeState()` + `getInputState()`.
+ * available, or synthesizes a full Phase 1 snapshot from `getRuntimeState()` + `getInputState()`.
  */
 export function readVehicleSnapshot(ctx: IEngineContext): IVehicleStateSnapshot {
   const ext = ctx as unknown as IExtendedEngineApi;
@@ -276,11 +319,12 @@ export function readVehicleSnapshot(ctx: IEngineContext): IVehicleStateSnapshot 
   const engineLoad = Math.max(0, Math.min(1, inp.throttle * 0.8 + (st.engineTorqueNm > 0 ? 0.2 : 0)));
 
   return {
-    tick: 0,
-    simTimeMs: st.currentLapTimeMs,
-    vehicleId: 'v0',
+    tick: st.simTick ?? 0,
+    simTimeMs: st.simTimeMs ?? st.currentLapTimeMs,
+    vehicleId: st.vehicleId ?? 'v0',
     slotIndex: 0,
     controllerKind: st.aiEnabled ? 'ai' : 'local',
+    inputSource: inp.inputSource ?? 'keyboard',
     position: st.position,
     rotation: st.rotation,
     linearVelocityWorld: st.linearVelocityWorld,
@@ -289,21 +333,26 @@ export function readVehicleSnapshot(ctx: IEngineContext): IVehicleStateSnapshot 
     forwardSpeedMs,
     longitudinalG: st.longitudinalG,
     lateralG: st.lateralG,
+    verticalG: st.verticalG ?? 0,
     yawRateRadS: st.yawRateRadS,
     bodySlipAngleRad,
-    rawSteerInput: inp.steer,
-    commandedSteer: inp.steer,
+    rawSteerInput: st.rawSteerInput ?? inp.steer,
+    commandedSteer: st.commandedSteer ?? inp.steer,
+    rackAngleRad: st.rackAngleRad ?? frontWheelAngleRad,
     frontWheelAngleRad,
     throttle: inp.throttle,
     brake: inp.brake,
     handbrake: inp.handbrake,
+    clutchEngagement: st.clutchEngagement ?? 1,
     brakeLightOn: inp.brake > 0.05,
     reverseState,
-    transmissionMode: 'auto',
-    assistPreset: 'beginner',
+    transmissionMode: st.transmissionMode ?? 'auto',
+    assistPreset: st.assistPreset ?? 'beginner',
     gear: st.gear,
     isShifting: st.isShifting,
-    shiftDirection: 0,
+    shiftDirection: st.shiftDirection ?? 0,
+    activeShiftDurationS: st.activeShiftDurationS ?? comp.shiftDurationSeconds ?? 0.18,
+    shiftProgress01: st.shiftProgress01 ?? 0,
     engineRpm: st.engineRpm,
     idleRpm: comp.idleRpm,
     redlineRpm: comp.redlineRpm,
@@ -313,6 +362,7 @@ export function readVehicleSnapshot(ctx: IEngineContext): IVehicleStateSnapshot 
     maxBoostBar: comp.maxBoostBar,
     fuelLiters: Math.max(0, st.fuelLiters),
     fuelCapacityL: Math.max(5, comp.build.fuelAndCooling.fuelLoadL),
+    coolantLiters: st.coolantLiters ?? comp.coolantCapacityL ?? 7.5,
     engineTempC: st.engineTempC,
     engineMaxSafeTempC: comp.engineMaxSafeTempC,
     engineLimpMode: st.engineLimpMode,
@@ -320,27 +370,29 @@ export function readVehicleSnapshot(ctx: IEngineContext): IVehicleStateSnapshot 
     downforceTotalN: st.downforceTotalN,
     diffuserStalled: st.diffuserStalled,
     wheels,
-    damageZones: ZERO_DAMAGE,
-    lastImpact: null,
+    damageZones: st.damageZones ?? ZERO_DAMAGE,
+    damageSeverity: st.damageSeverity ?? (st.isCooked ? 'cooked' : st.engineLimpMode ? 'limping' : 'healthy'),
+    isCooked: Boolean(st.isCooked || st.engineBlown),
+    cookedReason: st.cookedReason ?? (st.engineBlown ? 'overheat' : null),
+    frameIntegrity: st.frameIntegrity ?? 1,
+    cumulativeNormalImpulseNs: st.cumulativeNormalImpulseNs ?? 0,
+    lastDamageImpulseTimeS: st.lastDamageImpulseTimeS ?? -10,
+    lastImpact: st.lastImpact ?? null,
     lapNumber: st.currentLap,
     sectorIndex: st.currentSector,
     sectorCount: 3,
     splineProgress: st.splineProgress,
-    lapArmed: st.currentLapTimeMs > 0 || speedMs > 0.5,
+    lapArmed: st.lapArmed ?? (st.currentLapTimeMs > 0 || speedMs > 0.5),
     currentLapTimeMs: st.currentLapTimeMs,
     lastLapTimeMs: st.lastLapTimeMs,
     bestLapTimeMs: st.bestLapTimeMs,
     lapDeltaMs: st.lapDeltaMs,
     sectorTimesMs: [st.sectorTimesMs[0], st.sectorTimesMs[1], st.sectorTimesMs[2]],
     lapValid: st.lapValid,
-    checkpointMask: 0,
+    checkpointMask: st.checkpointMask ?? 0,
   };
 }
 
-/**
- * Normalizes either the legacy `ILapFinishedPayload` or the v2 contract `ILapFinishedEvent`
- * into a guaranteed `ILapFinishedEvent` for Debrief & PB history.
- */
 export function normalizeLapFinishedEvent(
   raw: Record<string, unknown>,
   track: ITrackSplineSchema
@@ -379,12 +431,14 @@ export function normalizeLapFinishedEvent(
     physicsVersion: String(raw.physicsVersion ?? CURRENT_PHYSICS_VERSION),
     rulesetVersion: String(raw.rulesetVersion ?? CURRENT_RULESET_VERSION),
     balanceVersionId: String(raw.balanceVersionId ?? 'v1.0.0'),
-    buildId: String(raw.buildId ?? 'build_starter_apex'),
-    buildSchemaVersion: normalizeBuildSchemaVersion(
-      raw.buildSchemaVersion as number | undefined
-    ) || CURRENT_BUILD_SCHEMA_VERSION,
+    buildId: String(raw.buildId ?? 'build_oe'),
+    buildSchemaVersion:
+      normalizeBuildSchemaVersion(raw.buildSchemaVersion as number | undefined) ||
+      CURRENT_BUILD_SCHEMA_VERSION,
     buildContentHash: raw.buildContentHash as string | undefined,
-    chassisId: String(raw.chassisId ?? 'chassis_apex_fr'),
+    buildClass: raw.buildClass as ILapFinishedEvent['buildClass'],
+    inputSource: raw.inputSource as ILapFinishedEvent['inputSource'],
+    chassisId: String(raw.chassisId ?? ''),
     pwrRatio: Number(raw.pwrRatio ?? 0),
     lapNumber: Number(raw.lapNumber ?? 1),
     lapTimeMs: Number(raw.lapTimeMs ?? 0),

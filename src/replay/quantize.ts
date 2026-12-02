@@ -126,6 +126,20 @@ export function unpackQuantizedInputs(
   return frames;
 }
 
+/**
+ * Unpacks RLE-encoded quantized replay inputs directly back into deterministic 120 Hz
+ * `IFixedStepInputFrame[]` for round-trip parity verification (including mouse-shaped steer frames).
+ */
+export function unpackReplayInputFrames(
+  runs: readonly IPackedInputRun[],
+  vehicleId: string,
+  controllerKind: VehicleControllerKind = 'replay',
+  inputSource: InputSourceKind = 'replay'
+): IFixedStepInputFrame[] {
+  const quantized = unpackQuantizedInputs(runs, vehicleId);
+  return quantized.map((q) => dequantizeInputFrame(q, controllerKind, inputSource));
+}
+
 export function vehicleSnapshotToCompactNet(
   snap: IVehicleStateSnapshot
 ): ICompactVehicleNetSnapshot {

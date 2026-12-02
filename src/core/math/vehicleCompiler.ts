@@ -1,14 +1,20 @@
 import { CHASSIS_BY_ID, CHASSIS_CATALOG, PARTS_BY_ID } from '../../content';
 import type { IVehicleCollisionHull } from '../../contracts/simulation';
-import type {
-  ICompiledVehicle,
-  IDynoPoint,
-  IEngineeringWarning,
-  IGlobalBalanceConfig,
-  ISpiderMetrics,
-  IVehicleBuildConfig,
-  Vec3,
+import {
+  getGearboxShiftDurationSeconds,
+  normalizeGearboxFamily,
+  type BodyTemplateId,
+  type DashArchetypeId,
+  type ICompiledVehicle,
+  type IDynoPoint,
+  type IEngineeringWarning,
+  type IGlobalBalanceConfig,
+  type IVehicleBuildConfig,
+  type IVehicleStats,
+  type PropulsionType,
+  type Vec3,
 } from '../types';
+import { runVehicleMicroBench, type MicroBenchVehicleInput } from './microBench';
 
 const FRAME_MASS_MULT: Record<IVehicleBuildConfig['chassis']['frameMaterial'], number> = {
   'Mild Steel': 1.08,
@@ -22,13 +28,6 @@ const FRAME_RIGIDITY_MULT: Record<IVehicleBuildConfig['chassis']['frameMaterial'
   Chromoly: 1.08,
   Aluminum: 1.15,
   'Carbon Monocoque': 1.48,
-};
-
-const FRAME_COST: Record<IVehicleBuildConfig['chassis']['frameMaterial'], number> = {
-  'Mild Steel': 0,
-  Chromoly: 3200,
-  Aluminum: 9500,
-  'Carbon Monocoque': 28000,
 };
 
 const CAGE_MASS_KG: Record<IVehicleBuildConfig['chassis']['rollCage'], number> = {
@@ -86,9 +85,24 @@ const DRIVETRAIN_LOSS: Record<IVehicleBuildConfig['chassis']['drivetrain'], { ef
   AWD: { eff: 0.88, extraMassKg: 58 },
 };
 
+function inferDashArchetype(bodyStyle: string): DashArchetypeId {
+  if (bodyStyle === 'mpv' || bodyStyle === 'minivan' || bodyStyle === 'pickup') {
+    return 'truck';
+  }
+  return 'sport';
+}
+
+function inferBodyTemplate(bodyStyle: string): BodyTemplateId {
+  if (bodyStyle === 'mpv' || bodyStyle === 'minivan' || bodyStyle === 'pickup') return 'mpv';
+  if (bodyStyle === 'hatch' || bodyStyle === 'microcar') return 'hatch';
+  if (bodyStyle === 'wedge' || bodyStyle === 'prototype') return 'wedge';
+  return 'sedan';
+}
+
 /**
  * Deterministic Vehicle Compiler
- * Converts any `IVehicleBuildConfig` + active `IGlobalBalanceConfig` into `ICompiledVehicle`.
+ * Converts any `IVehicleBuildConfig` + active `IGlobalBalanceConfig` into `ICompiledVehicle`
+ * paired with `<2 ms` 1D Sim-Matched Micro-Bench honest performance metrics.
  */
 export function compileVehicleBuild(
   build: IVehicleBuildConfig,
@@ -97,7 +111,7 @@ export function compileVehicleBuild(
   const chassis = CHASSIS_BY_ID.get(build.chassisId) ?? CHASSIS_CATALOG[0];
   const roadGeometry = chassis.roadGeometry;
 
-  const getPart = (id?: string) => id ? PARTS_BY_ID.get(id) : undefined;
+  const getPart = (id?: string) => (id ? PARTS_BY_ID.get(id) : undefined);
   const blockPart = getPart(build.equippedPartIds.engineBlockId);
   const aspPart = getPart(build.equippedPartIds.aspirationId);
   const exhPart = getPart(build.equippedPartIds.exhaustId);
@@ -115,9 +129,26 @@ export function compileVehicleBuild(
   const radPart = getPart(build.equippedPartIds.radiatorId);
   const padPart = getPart(build.equippedPartIds.brakePadId);
   const oilCooler = getPart(build.equippedPartIds.oilCoolerId);
+  const hybridPart = getPart(build.equippedPartIds.hybrid48vId);
 
   const layoutSpec = ENGINE_LAYOUT_SPECS[build.engine.layout];
   const drvSpec = DRIVETRAIN_LOSS[build.chassis.drivetrain];
+
+  const isgTorqueNm = hybridPart?.modifiers.isgTorqueNm ?? 0;
+  const isgPowerKw = hybridPart?.modifiers.isgPowerKw ?? 0;
+  const isgRegenTorqueNm = hybridPart?.modifiers.isgRegenTorqueNm ?? 0;
+
+  const propulsion: PropulsionType =
+    build.engine.propulsion ??
+    chassis.propulsion ??
+    (build.engine.layout === 'I4 Diesel'
+      ? 'diesel'
+      : isgTorqueNm > 0
+        ? 'mild_hybrid_48v'
+        : 'gasoline');
+
+  const gearboxFamily = normalizeGearboxFamily(build.drivetrain.gearboxType);
+  const shiftDurationSeconds = getGearboxShiftDurationSeconds(gearboxFamily);
 
   // 1. Mass, CG & Inertia
   const frameMass = chassis.baseMassKg * FRAME_MASS_MULT[build.chassis.frameMaterial];
@@ -134,6 +165,7 @@ export function compileVehicleBuild(
     (diffAeroPart?.modifiers.massKg ?? 0) +
     (wingPart?.modifiers.massKg ?? 0);
   const radiatorMass = (radPart?.modifiers.massKg ?? 12) + (oilCooler?.modifiers.massKg ?? 0);
+  const hybridMass = hybridPart?.modifiers.massKg ?? 0;
 
   const rimRadiusM = (build.wheelsAndTires.rimDiameterIn * 0.0254) / 2;
   const sidewallFrontM = (build.wheelsAndTires.tireWidthFrontMm / 1000) * (build.wheelsAndTires.sidewallProfilePct / 100);
@@ -167,6 +199,7 @@ export function compileVehicleBuild(
     bodyMass +
     aeroAddonsMass +
     radiatorMass +
+    hybridMass +
     totalUnsprungKg;
 
   const fuelMassKg = build.fuelAndCooling.fuelLoadL * 0.75;
@@ -195,6 +228,7 @@ export function compileVehicleBuild(
     gearboxMass * (engineZ > 0 ? 0.08 : -halfWb * 0.62) +
     diffMass * (build.chassis.drivetrain === 'FF' ? halfWb * 0.72 : -halfWb * 0.85) +
     fuelMassKg * (-halfWb * 0.28) +
+    hybridMass * (-halfWb * 0.35) +
     build.chassis.ballastMassKg * (build.chassis.ballastPositionX * halfWb * 0.85) +
     unsprungFront * 2 * halfWb +
     unsprungRear * 2 * -halfWb;
@@ -231,8 +265,8 @@ export function compileVehicleBuild(
     CAGE_RIGIDITY_MULT[build.chassis.rollCage] *
     (susPart?.modifiers.rigidityMultiplier ?? 1.0);
 
-  // 2. Dyno Curve & Powertrain
-  const diesel = build.engine.layout === 'I4 Diesel';
+  // 2. Dyno Curve & Powertrain (reads and applies engines.json powerMultiplier & torqueMultiplier!)
+  const diesel = propulsion === 'diesel' || build.engine.layout === 'I4 Diesel';
   const idleRpm = diesel ? 800 : build.engine.layout === 'Rotary' ? 1150 : 900;
   const revLimiterRpm = build.engine.revLimiterRpm;
   const redlineRpm = Math.max(idleRpm + 2000, revLimiterRpm - 350);
@@ -241,7 +275,11 @@ export function compileVehicleBuild(
   const maxBoostBar = isForced ? build.engine.turboBoostBar : 0;
   const ecuPowerMult =
     build.engine.ecuTune === 'Qualifying Attack' ? 1.055 : build.engine.ecuTune === 'Eco / Endurance' ? 0.93 : 1.0;
-  const exhPowerMult = exhPart?.modifiers.powerMultiplier ?? 1.0;
+
+  const blockPowerMult = (blockPart?.modifiers.powerMultiplier ?? 1.0) * (blockPart?.modifiers.torqueMultiplier ?? 1.0);
+  const aspPowerMult = (aspPart?.modifiers.powerMultiplier ?? 1.0) * (aspPart?.modifiers.torqueMultiplier ?? 1.0);
+  const exhPowerMult = (exhPart?.modifiers.powerMultiplier ?? 1.0) * (exhPart?.modifiers.torqueMultiplier ?? 1.0);
+  const partPowerMult = blockPowerMult * aspPowerMult * exhPowerMult;
 
   const cam = build.engine.camshaftProfile; // 0..1
   const optimalTorqueRpm = diesel
@@ -287,7 +325,7 @@ export function compileVehicleBuild(
         volumetricEff *
         boostPressureMult *
         ecuPowerMult *
-        exhPowerMult *
+        partPowerMult *
         (1 - frictionDrop)
     );
     const powerHp = (torqueNm * rpm) / 7127;
@@ -309,8 +347,10 @@ export function compileVehicleBuild(
     });
   }
 
-  const pwrRatioHpPerKg = peakPowerHp / totalMassKg;
-  const shiftDurationSeconds = (gbxPart?.modifiers.shiftTimeMs ?? 175) / 1000;
+  // Account for 48V ISG torque-fill contribution in reported peak HP/torque summary (still strictly ICE-assisted)
+  const reportedPeakPowerHp = peakPowerHp + (propulsion === 'mild_hybrid_48v' ? isgPowerKw * 1.341 : 0);
+  const pwrRatioHpPerKg = reportedPeakPowerHp / totalMassKg;
+
   const baseTurboSpool =
     build.engine.aspiration === 'Twin-Turbo' ? 5.8 : build.engine.aspiration === 'Single Turbo' ? 3.8 : 14.0;
   const turboSpoolRate = baseTurboSpool / Math.max(0.25, balanceConfig.physics_bias.turbo_lag_mult);
@@ -318,15 +358,14 @@ export function compileVehicleBuild(
   const ecuFuelMult =
     build.engine.ecuTune === 'Qualifying Attack' ? 1.25 : build.engine.ecuTune === 'Eco / Endurance' ? 0.82 : 1.0;
   const fuelBurnRateLPerSecAtMaxPower =
-    (peakPowerHp * 0.000095 * layoutSpec.fuelMult * ecuFuelMult * (1 + maxBoostBar * 0.18));
+    peakPowerHp * 0.000095 * layoutSpec.fuelMult * ecuFuelMult * (1 + maxBoostBar * 0.18);
 
   // 3. Aerodynamics
   const frontalAreaM2 = chassis.baseFrontalAreaM2 * (build.chassis.trackWidthM / chassis.baseTrackWidthM);
   const wingAngleFactor = build.aero.rearWing === 'None' ? 0 : 0.35 + (build.aero.wingAngleDeg / 20) * 0.95;
   const brakeDuctDrag = (build.brakes.brakeDuctOpeningPct / 100) * 0.018;
 
-  const liftCoefficientFrontCl =
-    (splitPart?.modifiers.downforceClFront ?? 0.05) + 0.06;
+  const liftCoefficientFrontCl = (splitPart?.modifiers.downforceClFront ?? 0.05) + 0.06;
   const diffuserBaseRearCl = diffAeroPart?.modifiers.downforceClRear ?? 0.04;
   const wingRearCl = (wingPart?.modifiers.downforceClRear ?? 0) * wingAngleFactor;
   const liftCoefficientRearCl = diffuserBaseRearCl + wingRearCl;
@@ -357,12 +396,13 @@ export function compileVehicleBuild(
   const peakTireMuFront = baseCompoundMu * widthFactorFront * pressureFactor;
   const peakTireMuRear = baseCompoundMu * widthFactorRear * pressureFactor;
 
-  const sidewallNorm = (60 - build.wheelsAndTires.sidewallProfilePct) / 30; // 0 (tall) .. 1 (low profile)
+  const sidewallNorm = (60 - build.wheelsAndTires.sidewallProfilePct) / 30;
   const pacejkaB = 8.8 + sidewallNorm * 4.2;
   const pacejkaC = 1.32 + sidewallNorm * 0.16;
   const pacejkaE = -0.55 + sidewallNorm * 0.35;
 
-  const baseCaliperTorque = ((calPart?.modifiers.brakeTorqueNm ?? 3000) + (padPart?.modifiers.brakeTorqueNm ?? 0)) * rotorSizeScale;
+  const baseCaliperTorque =
+    ((calPart?.modifiers.brakeTorqueNm ?? 3000) + (padPart?.modifiers.brakeTorqueNm ?? 0)) * rotorSizeScale;
   const biasFront = build.brakes.brakeBiasFrontPct / 100;
   const maxBrakeTorquePerAxleFrontNm = baseCaliperTorque * 2 * biasFront;
   const maxBrakeTorquePerAxleRearNm = baseCaliperTorque * 2 * (1 - biasFront);
@@ -386,10 +426,10 @@ export function compileVehicleBuild(
   ];
 
   const wheelPositionsLocal: [Vec3, Vec3, Vec3, Vec3] = [
-    { x: halfTrack, y: wheelRadiusFrontM + 0.04, z: halfWb }, // FL (+X = Left, +Z = Forward)
-    { x: -halfTrack, y: wheelRadiusFrontM + 0.04, z: halfWb }, // FR (-X = Right, +Z = Forward)
-    { x: halfTrack, y: wheelRadiusRearM + 0.04, z: -halfWb }, // RL
-    { x: -halfTrack, y: wheelRadiusRearM + 0.04, z: -halfWb }, // RR
+    { x: halfTrack, y: wheelRadiusFrontM + 0.04, z: halfWb },
+    { x: -halfTrack, y: wheelRadiusFrontM + 0.04, z: halfWb },
+    { x: halfTrack, y: wheelRadiusRearM + 0.04, z: -halfWb },
+    { x: -halfTrack, y: wheelRadiusRearM + 0.04, z: -halfWb },
   ];
 
   const axleDelta = halfWb - chassis.baseWheelbaseM / 2;
@@ -408,8 +448,9 @@ export function compileVehicleBuild(
     wheelRR: wheelPositionsLocal[3],
   };
 
-  // 6. Thermals
-  const radiatorCoolingKw = (radPart?.modifiers.coolingCapacityKw ?? 64) + (oilCooler?.modifiers.coolingCapacityKw ?? 0);
+  // 6. Thermals & Coolant
+  const radiatorCoolingKw = (radPart?.modifiers.coolingCapacityKw ?? 88) + (oilCooler?.modifiers.coolingCapacityKw ?? 0);
+  const coolantCapacityL = radPart?.modifiers.coolantCapacityL ?? chassis.coolantCapacityL ?? 7.5;
   const engineMaxSafeTempC = blockPart?.modifiers.maxSafeTempC ?? 116;
   const engineHeatMultiplier =
     (blockPart?.modifiers.heatGenerationMultiplier ?? 1.0) *
@@ -418,34 +459,127 @@ export function compileVehicleBuild(
     (build.engine.ecuTune === 'Qualifying Attack' ? 1.22 : build.engine.ecuTune === 'Eco / Endurance' ? 0.85 : 1.0);
   const brakeCoolingFactor = 0.45 + (build.brakes.brakeDuctOpeningPct / 100) * 1.15;
 
-  // 7. Top Speed, Spider Metrics & Engineering Warnings
-  const topGearRatio = build.drivetrain.gearRatios[build.drivetrain.gearRatios.length - 1] ?? 0.86;
-  const gearingMaxSpeedMs =
-    ((revLimiterRpm / 60) * 2 * Math.PI * wheelRadiusRearM) /
-    (topGearRatio * build.drivetrain.finalDriveRatio);
-  const effDragCd = dragCoefficientCd * balanceConfig.physics_bias.aero_drag_mult;
-  const aeroMaxSpeedMs = Math.cbrt(
-    (peakPowerHp * 745.7 * drvSpec.eff) / Math.max(0.15, 0.5 * 1.225 * frontalAreaM2 * effDragCd)
-  );
-  const estimatedTopSpeedKph = Math.round(Math.min(gearingMaxSpeedMs, aeroMaxSpeedMs) * 3.6);
+  const anchors = roadGeometry
+    ? {
+        cockpitEyeLocal: roadGeometry.eye,
+        steeringWheelLocal: roadGeometry.steeringWheel,
+        hoodCamLocal: roadGeometry.hoodCam,
+      }
+    : (CHASSIS_COCKPIT_ANCHORS[chassis.id] ?? {
+        cockpitEyeLocal: { x: 0.34, y: 1.06, z: -0.08 },
+        steeringWheelLocal: { x: 0.34, y: 0.84, z: 0.38 },
+        hoodCamLocal: { x: 0.0, y: 1.10, z: 0.72 },
+      });
 
-  const spider: ISpiderMetrics = {
-    acceleration: clamp100((pwrRatioHpPerKg / 0.48) * 78 + (5.2 - shiftDurationSeconds * 10) * 4),
-    topSpeed: clamp100(((estimatedTopSpeedKph - 160) / 195) * 100),
-    corneringG: clamp100(
-      (((peakTireMuFront + peakTireMuRear) * 0.5 * balanceConfig.physics_bias.pacejka_grip_mult - 0.85) / 0.95) * 68 +
-        totalCl * balanceConfig.physics_bias.aero_downforce_mult * 22
-    ),
-    braking: clamp100(
-      ((baseCaliperTorque / 5200) * 55 + ((peakTireMuFront - 0.9) / 0.8) * 45) * (1250 / totalMassKg)
-    ),
-    thermalStability: clamp100(
-      (radiatorCoolingKw / Math.max(25, peakPowerHp * 0.22 * engineHeatMultiplier)) * 58 +
-        brakeCoolingFactor * 22
-    ),
-    aeroEfficiency: clamp100(35 + (totalCl / Math.max(0.2, dragCoefficientCd)) * 18),
+  const hullHalfHeight = roadGeometry ? (roadGeometry.collisionTopM - roadGeometry.collisionBottomM) / 2 : 0.34;
+  const hullHalfLength = roadGeometry
+    ? halfWb + (roadGeometry.frontOverhangM + roadGeometry.rearOverhangM) / 2
+    : wheelbaseM * 0.76;
+  const collisionHull: IVehicleCollisionHull = {
+    halfExtents: {
+      x: trackWidthM * 0.44,
+      y: hullHalfHeight,
+      z: hullHalfLength,
+    },
+    localOffset: {
+      x: 0,
+      y: roadGeometry ? roadGeometry.collisionBottomM + hullHalfHeight : 0.64,
+      z: roadGeometry ? (roadGeometry.frontOverhangM - roadGeometry.rearOverhangM) / 2 : 0,
+    },
+    friction: 0.15,
+    restitution: 0.12,
   };
 
+  const compiledBase: MicroBenchVehicleInput = {
+    build,
+    chassisName: chassis.name,
+    brandId: chassis.brandId ?? 'modulus',
+    dashArchetype: chassis.dashArchetype ?? inferDashArchetype(chassis.bodyStyle),
+    bodyTemplate: chassis.bodyTemplate ?? inferBodyTemplate(chassis.bodyStyle),
+    propulsion,
+    gearboxFamily,
+    bodyStyle: chassis.bodyStyle,
+    dryMassKg: Math.round(dryMassKg * 10) / 10,
+    fuelMassKg: Math.round(fuelMassKg * 10) / 10,
+    totalMassKg: Math.round(totalMassKg * 10) / 10,
+    unsprungMassPerCornerKg: [unsprungFront, unsprungFront, unsprungRear, unsprungRear],
+    cgPositionLocal,
+    cgHeightM: Math.round(cgHeightM * 1000) / 1000,
+    frontWeightDistributionPct: Math.round(frontWeightDistributionPct * 10) / 10,
+    yawInertiaKgM2,
+    pitchInertiaKgM2,
+    rollInertiaKgM2,
+    torsionalRigidityNmDeg: Math.round(torsionalRigidityNmDeg),
+    wheelbaseM,
+    trackWidthM,
+    wheelRadiusFrontM,
+    wheelRadiusRearM,
+    wheelPositionsLocal,
+    suspensionRestLengthM,
+    suspensionMaxTravelM: 0.14,
+    hardpoints: scaledHardpoints,
+    cockpitEyeLocal: anchors.cockpitEyeLocal,
+    steeringWheelLocal: anchors.steeringWheelLocal,
+    hoodCamLocal: anchors.hoodCamLocal,
+    collisionHull,
+    steeringLockDeg: roadGeometry?.steeringLockDeg ?? 30,
+    idleRpm,
+    redlineRpm,
+    revLimiterRpm,
+    peakTorqueNm: Math.round(peakTorqueNm * 10) / 10,
+    peakTorqueRpm,
+    peakPowerHp: Math.round(reportedPeakPowerHp * 10) / 10,
+    peakPowerRpm,
+    pwrRatioHpPerKg: Math.round(pwrRatioHpPerKg * 1000) / 1000,
+    engineRotationalInertiaKgM2: 0.14 + build.drivetrain.flywheelMassKg * 0.022,
+    wheelRotationalInertiaKgM2,
+    drivetrainLossEfficiency: drvSpec.eff,
+    shiftDurationSeconds,
+    maxBoostBar,
+    turboSpoolRate,
+    fuelBurnRateLPerSecAtMaxPower,
+    isgTorqueNm,
+    isgPowerKw,
+    isgRegenTorqueNm,
+    dynoCurve,
+    frontalAreaM2: Math.round(frontalAreaM2 * 100) / 100,
+    dragCoefficientCd: Math.round(dragCoefficientCd * 1000) / 1000,
+    liftCoefficientFrontCl: Math.round(liftCoefficientFrontCl * 1000) / 1000,
+    liftCoefficientRearCl: Math.round(liftCoefficientRearCl * 1000) / 1000,
+    aeroBalanceFrontPct: Math.round(aeroBalanceFrontPct * 10) / 10,
+    diffuserOptimalRideHeightMm,
+    peakTireMuFront: Math.round(peakTireMuFront * 1000) / 1000,
+    peakTireMuRear: Math.round(peakTireMuRear * 1000) / 1000,
+    tireOptimalTempWindowC: tirePart?.modifiers.optimalTempWindowC ?? [60, 95],
+    tireWearRateMultiplier: tirePart?.modifiers.wearRateMultiplier ?? 1.0,
+    pacejkaB,
+    pacejkaC,
+    pacejkaE,
+    maxBrakeTorquePerAxleFrontNm,
+    maxBrakeTorquePerAxleRearNm,
+    brakeMaxSafeTempC: (rotorPart?.modifiers.maxSafeTempC ?? 700) + (padPart?.modifiers.brakeFadeThresholdDeltaC ?? 0),
+    brakeColdBiteFactor: (rotorPart?.modifiers.coldBiteFactor ?? 1) * (padPart?.modifiers.coldBiteFactor ?? 1),
+    radiatorCoolingKw,
+    coolantCapacityL,
+    engineThermalCapacityJPerC: 18500,
+    engineMaxSafeTempC,
+    engineHeatMultiplier,
+    brakeCoolingFactor,
+  };
+
+  // 7. Honest <2ms 1D Sim-Matched Micro-Bench (replaces legacy analytical top-speed guesswork & SpiderChart)
+  const microBench = runVehicleMicroBench(compiledBase, balanceConfig);
+  const estimatedTopSpeedKph = Math.round(microBench.trueVmaxKph);
+  const stats: IVehicleStats = {
+    ...microBench,
+    peakPowerHp: compiledBase.peakPowerHp,
+    peakTorqueNm: compiledBase.peakTorqueNm,
+    totalMassKg: compiledBase.totalMassKg,
+    pwrRatioHpPerKg: compiledBase.pwrRatioHpPerKg,
+    frontWeightDistributionPct: compiledBase.frontWeightDistributionPct,
+  };
+
+  // 8. Honest Engineering Diagnostics (backed by Micro-Bench thermal & aero truth)
   const warnings: IEngineeringWarning[] = [];
 
   if (aeroBalanceFrontPct > 58 && totalCl > 0.45) {
@@ -466,14 +600,13 @@ export function compileVehicleBuild(
     });
   }
 
-  const estThermalLoadKw = peakPowerHp * 0.24 * engineHeatMultiplier * balanceConfig.physics_bias.thermal_heat_soak_mult;
-  if (estThermalLoadKw > radiatorCoolingKw * 1.15) {
+  if (microBench.secondsToLimp !== null) {
     warnings.push({
       id: 'warn_thermal_overload',
       severity: 'critical',
       module: 'cooling',
       title: 'Thermal Overload: Radiator Undersized',
-      message: `Estimated heat rejection (${estThermalLoadKw.toFixed(0)} kW) exceeds ${build.fuelAndCooling.radiatorSpec} capacity (${radiatorCoolingKw} kW). Engine will enter limp mode.`,
+      message: `WOT heat rejection reaches ${engineMaxSafeTempC}°C limp threshold in ${microBench.secondsToLimp.toFixed(1)}s on ${build.fuelAndCooling.radiatorSpec} cooling (${radiatorCoolingKw} kW). Upgrade radiator or oil cooler.`,
     });
   }
 
@@ -515,127 +648,11 @@ export function compileVehicleBuild(
     });
   }
 
-  // Build Cost Sum
-  const rawPartsSum =
-    chassis.price +
-    FRAME_COST[build.chassis.frameMaterial] +
-    (blockPart?.price ?? 0) +
-    (aspPart?.price ?? 0) +
-    (exhPart?.price ?? 0) +
-    (gbxPart?.price ?? 0) +
-    (diffPart?.price ?? 0) +
-    (susPart?.price ?? 0) +
-    (rimPart?.price ?? 0) +
-    (tirePart?.price ?? 0) +
-    (rotorPart?.price ?? 0) +
-    (calPart?.price ?? 0) +
-    (bodyPart?.price ?? 0) +
-    (splitPart?.price ?? 0) +
-    (diffAeroPart?.price ?? 0) +
-    (wingPart?.price ?? 0) +
-    (radPart?.price ?? 0) + (padPart?.price ?? 0) + (oilCooler?.price ?? 0);
-
-  const estimatedBuildValueCredits = Math.round(rawPartsSum * balanceConfig.economy_bias.part_price_mult);
-
-  const anchors = roadGeometry ? {
-    cockpitEyeLocal: roadGeometry.eye,
-    steeringWheelLocal: roadGeometry.steeringWheel,
-    hoodCamLocal: roadGeometry.hoodCam,
-  } : (CHASSIS_COCKPIT_ANCHORS[chassis.id] ?? {
-    cockpitEyeLocal: { x: 0.34, y: 1.06, z: -0.08 },
-    steeringWheelLocal: { x: 0.34, y: 0.84, z: 0.38 },
-    hoodCamLocal: { x: 0.0, y: 1.10, z: 0.72 },
-  });
-  const hullHalfHeight = roadGeometry ? (roadGeometry.collisionTopM - roadGeometry.collisionBottomM) / 2 : 0.34;
-  const hullHalfLength = roadGeometry ? halfWb + (roadGeometry.frontOverhangM + roadGeometry.rearOverhangM) / 2 : wheelbaseM * 0.76;
-  const collisionHull: IVehicleCollisionHull = {
-    halfExtents: {
-      x: trackWidthM * 0.44,
-      y: hullHalfHeight,
-      z: hullHalfLength,
-    },
-    localOffset: {
-      x: 0,
-      y: roadGeometry ? roadGeometry.collisionBottomM + hullHalfHeight : 0.64,
-      z: roadGeometry ? (roadGeometry.frontOverhangM - roadGeometry.rearOverhangM) / 2 : 0,
-    },
-    friction: 0.15,
-    restitution: 0.12,
-  };
-
   return {
-    build,
-    chassisName: chassis.name,
-    bodyStyle: chassis.bodyStyle,
-    dryMassKg: Math.round(dryMassKg * 10) / 10,
-    fuelMassKg: Math.round(fuelMassKg * 10) / 10,
-    totalMassKg: Math.round(totalMassKg * 10) / 10,
-    unsprungMassPerCornerKg: [unsprungFront, unsprungFront, unsprungRear, unsprungRear],
-    cgPositionLocal,
-    cgHeightM: Math.round(cgHeightM * 1000) / 1000,
-    frontWeightDistributionPct: Math.round(frontWeightDistributionPct * 10) / 10,
-    yawInertiaKgM2,
-    pitchInertiaKgM2,
-    rollInertiaKgM2,
-    torsionalRigidityNmDeg: Math.round(torsionalRigidityNmDeg),
-    wheelbaseM,
-    trackWidthM,
-    wheelRadiusFrontM,
-    wheelRadiusRearM,
-    wheelPositionsLocal,
-    suspensionRestLengthM,
-    suspensionMaxTravelM: 0.14,
-    hardpoints: scaledHardpoints,
-    cockpitEyeLocal: anchors.cockpitEyeLocal,
-    steeringWheelLocal: anchors.steeringWheelLocal,
-    hoodCamLocal: anchors.hoodCamLocal,
-    collisionHull,
-    steeringLockDeg: roadGeometry?.steeringLockDeg ?? 30,
-    idleRpm,
-    redlineRpm,
-    revLimiterRpm,
-    peakTorqueNm: Math.round(peakTorqueNm * 10) / 10,
-    peakTorqueRpm,
-    peakPowerHp: Math.round(peakPowerHp * 10) / 10,
-    peakPowerRpm,
-    pwrRatioHpPerKg: Math.round(pwrRatioHpPerKg * 1000) / 1000,
-    engineRotationalInertiaKgM2: 0.14 + build.drivetrain.flywheelMassKg * 0.022,
-    wheelRotationalInertiaKgM2,
-    drivetrainLossEfficiency: drvSpec.eff,
-    shiftDurationSeconds,
-    maxBoostBar,
-    turboSpoolRate,
-    fuelBurnRateLPerSecAtMaxPower,
-    dynoCurve,
-    frontalAreaM2: Math.round(frontalAreaM2 * 100) / 100,
-    dragCoefficientCd: Math.round(dragCoefficientCd * 1000) / 1000,
-    liftCoefficientFrontCl: Math.round(liftCoefficientFrontCl * 1000) / 1000,
-    liftCoefficientRearCl: Math.round(liftCoefficientRearCl * 1000) / 1000,
-    aeroBalanceFrontPct: Math.round(aeroBalanceFrontPct * 10) / 10,
-    diffuserOptimalRideHeightMm,
-    peakTireMuFront: Math.round(peakTireMuFront * 1000) / 1000,
-    peakTireMuRear: Math.round(peakTireMuRear * 1000) / 1000,
-    tireOptimalTempWindowC: tirePart?.modifiers.optimalTempWindowC ?? [60, 95],
-    tireWearRateMultiplier: tirePart?.modifiers.wearRateMultiplier ?? 1.0,
-    pacejkaB,
-    pacejkaC,
-    pacejkaE,
-    maxBrakeTorquePerAxleFrontNm,
-    maxBrakeTorquePerAxleRearNm,
-    brakeMaxSafeTempC: (rotorPart?.modifiers.maxSafeTempC ?? 700) + (padPart?.modifiers.brakeFadeThresholdDeltaC ?? 0),
-    brakeColdBiteFactor: (rotorPart?.modifiers.coldBiteFactor ?? 1) * (padPart?.modifiers.coldBiteFactor ?? 1),
-    radiatorCoolingKw,
-    engineThermalCapacityJPerC: 18500,
-    engineMaxSafeTempC,
-    engineHeatMultiplier,
-    brakeCoolingFactor,
-    estimatedBuildValueCredits,
+    ...compiledBase,
+    microBench,
+    stats,
     estimatedTopSpeedKph,
-    spider,
     warnings,
   };
-}
-
-function clamp100(val: number): number {
-  return Math.max(5, Math.min(100, Math.round(val)));
 }

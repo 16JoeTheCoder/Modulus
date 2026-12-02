@@ -16,7 +16,7 @@
     "subCategory": "rotor",
     "name": "Two-Piece Slotted J-Hook Steel Rotors",
     "description": "Aluminum hats cut hub weight while degassing pads up to 740°C.",
-    "price": 3900,
+    "price": 0,
     "starterUnlocked": true,
     "specKey": "Slotted Steel",
     "modifiers": { "unsprungMassPerCornerKg": 6.6, "maxSafeTempC": 740, "coldBiteFactor": 0.98 }
@@ -27,8 +27,8 @@
     "subCategory": "rotor",
     "name": "Cross-Drilled Carbon-Ceramic Matrix",
     "description": "Halves rotor mass and shrugs off 920°C stops, but glazed/weak below 220°C.",
-    "price": 12400,
-    "starterUnlocked": false,
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "Carbon-Ceramic",
     "modifiers": { "unsprungMassPerCornerKg": 3.8, "maxSafeTempC": 920, "coldBiteFactor": 0.76 }
   },
@@ -49,7 +49,7 @@
     "subCategory": "caliper",
     "name": "Fixed 4-Piston Forged Calipers",
     "description": "Crisp pedal modulation and strong threshold braking control.",
-    "price": 2800,
+    "price": 0,
     "starterUnlocked": true,
     "specKey": "4-Pot",
     "modifiers": { "brakeTorqueNm": 3250 }
@@ -60,8 +60,8 @@
     "subCategory": "caliper",
     "name": "6-Piston Radial-Mount GT Calipers",
     "description": "High-downforce stopping authority with staggered piston bore sizing.",
-    "price": 6400,
-    "starterUnlocked": false,
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "6-Pot",
     "modifiers": { "brakeTorqueNm": 4150 }
   },
@@ -71,8 +71,8 @@
     "subCategory": "caliper",
     "name": "8-Pot Billet Endurance Monoblocks",
     "description": "Maximum clamping force capable of locking slicks at 280 km/h.",
-    "price": 10200,
-    "starterUnlocked": false,
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "8-Pot Monoblock",
     "modifiers": { "brakeTorqueNm": 4950 }
   }

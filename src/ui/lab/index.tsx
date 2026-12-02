@@ -1,33 +1,25 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
-  Bot,
   Box,
-  ChevronDown,
-  ChevronUp,
-  Cloud,
   Cog,
   Cpu,
   Disc,
+  Eye,
   Flame,
   Gauge,
-  Layers,
   Play,
-  Save,
+  RotateCcw,
   Settings,
-  Shield,
   Sliders,
-  Target,
-  Trophy,
   Wind,
-  Wrench,
+  X,
 } from 'lucide-react';
-import { NewCarPicker } from '../garage/NewCarPicker';
 import type { ModulusEngine } from '../../core/Engine';
 import type { StorageSync } from '../../core/StorageSync';
 import type {
-  IAuthUser,
   ICompiledVehicle,
   IGlobalBalanceConfig,
   ILabOverlayOptions,
@@ -36,27 +28,21 @@ import type {
   PartModuleCategory,
   VisualMode,
 } from '../../core/types';
-import {
-  formatSpeedFromKph,
-  speedUnitLabel,
-  updatePlayerSettings,
-  type LabExperienceMode,
-  type PlayerSettings,
-} from '../settingsStore';
-import { BeginnerLabPanel } from './BeginnerLabPanel';
+import { emitHighlightModule, restoreOeBuildSafe } from '../engineBridge';
+import { formatSpeedFromKph, speedUnitLabel, type PlayerSettings } from '../settingsStore';
 import { CircuitModal } from './CircuitModal';
 import { DynoChart } from './DynoChart';
 import { ModuleEditor } from './ModuleEditor';
-import { SpiderChart } from './SpiderChart';
 
 export interface ILabViewProps {
   engine: ModulusEngine;
   storage: StorageSync;
   visible: boolean;
+  initialModule?: PartModuleCategory | null;
   settings: PlayerSettings;
   onBackToGarage: () => void;
   onOpenSettings: () => void;
-  onLaunchDrive: (aiEnabled: boolean, modeOverride?: 'practice' | 'time_trial' | 'drift') => void;
+  onLaunchDrive: (aiEnabled: boolean, modeOverride?: 'practice' | 'time_trial') => void;
 }
 
 const MODULES: Array<{
@@ -65,20 +51,33 @@ const MODULES: Array<{
   short: string;
   icon: typeof Box;
 }> = [
-  { id: 'chassis', label: 'Chassis & Frame', short: 'Chassis', icon: Box },
-  { id: 'engine', label: 'Engine & ECU', short: 'Engine', icon: Cpu },
-  { id: 'drivetrain', label: 'Gearbox & Diff', short: 'Drive', icon: Cog },
+  { id: 'chassis', label: 'Chassis & Frame', short: 'Chas', icon: Box },
+  { id: 'engine', label: 'Engine & ECU', short: 'Eng', icon: Cpu },
+  { id: 'drivetrain', label: 'Gearbox & Diff', short: 'Drv', icon: Cog },
   { id: 'suspension', label: 'Suspension', short: 'Susp', icon: Sliders },
-  { id: 'tires', label: 'Wheels & Tires', short: 'Tires', icon: Disc },
-  { id: 'brakes', label: 'Brakes', short: 'Brakes', icon: Gauge },
+  { id: 'tires', label: 'Wheels & Tires', short: 'Tire', icon: Disc },
+  { id: 'brakes', label: 'Brakes', short: 'Brk', icon: Gauge },
   { id: 'aero', label: 'Aero & Body', short: 'Aero', icon: Wind },
-  { id: 'cooling', label: 'Fuel & Cooling', short: 'Cooling', icon: Flame },
+  { id: 'cooling', label: 'Fuel & Cooling', short: 'Cool', icon: Flame },
 ];
 
+type ActiveDrawer = PartModuleCategory | 'bench' | null;
+
+/**
+ * Unified Progressive Engineering Lab (`05_SPEC` §2 & `06_SPEC` §2).
+ * - Single `40px` top bar (`data-testid="lab-top-bar"`).
+ * - `48px` left vertical icon rail (`data-testid="lab-icon-rail"`).
+ * - Mutually exclusive `296px` edge drawers on mobile landscape (0px overlaps on `844x390` & `667x375`).
+ * - Open-Hood & Pulled-Wheel inspection toggles (`lab:overlay-toggled` + `lab:highlight-module`).
+ * - 1-click "Restore OE Spec" button in Lab header (`data-testid="lab-restore-oe"`).
+ * - Honest `<2 ms` Micro-Bench stat readout (`0-100`, `Vmax`, `100-0m`, `Lat G`, `30s WOT Temp`, `Time to Limp`).
+ * - ALWAYS clears `highlightedModule = null` whenever closing a drawer or exiting Lab!
+ */
 export function EngineeringLab({
   engine,
   storage,
   visible,
+  initialModule,
   settings,
   onBackToGarage,
   onOpenSettings,
@@ -95,500 +94,398 @@ export function EngineeringLab({
   const [overlays, setOverlays] = useState<ILabOverlayOptions>(() =>
     engine.getLabOverlayOptions()
   );
-  const [credits, setCredits] = useState<number>(() => storage.getCredits());
-  const [ownedPartIds, setOwnedPartIds] = useState<string[]>(
-    () => storage.getGarageState().ownedPartIds
-  );
-  const [savedBuilds, setSavedBuilds] = useState<IVehicleBuildConfig[]>(
-    () => storage.getGarageState().savedBuilds
-  );
-  const [user, setUser] = useState<IAuthUser | null>(() => storage.getUser());
-  const [syncing, setSyncing] = useState(false);
-  const [saveToast, setSaveToast] = useState<string | null>(null);
-
-  const [activeModule, setActiveModule] = useState<PartModuleCategory>('chassis');
-  const [drawerOpen, setDrawerOpen] = useState(true);
-  const [telemetryOpen, setTelemetryOpen] = useState(true);
+  const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>(initialModule ?? null);
   const [circuitModalOpen, setCircuitModalOpen] = useState(false);
+
+  const clearInspectionState = useCallback(() => {
+    emitHighlightModule(engine, null);
+    engine.setLabOverlayOptions({
+      highlightedModule: null,
+      hoodOpen: false,
+      pulledWheel: false,
+    });
+  }, [engine]);
+
+  // Sync external initialModule jump (e.g. from Debrief / COOKED Mechanic Card)
+  useEffect(() => {
+    if (visible && initialModule) {
+      setActiveDrawer(initialModule);
+      emitHighlightModule(engine, initialModule);
+    }
+  }, [visible, initialModule, engine]);
+
+  // Always clear highlightedModule when leaving Lab
+  useEffect(() => {
+    if (!visible || visualMode !== 'lab') {
+      clearInspectionState();
+    }
+  }, [visible, visualMode, clearInspectionState]);
 
   useEffect(() => {
     const unsubs = [
       engine.events.on('mode:changed', ({ mode }) => setVisualMode(mode)),
-      engine.events.on('car:rebuilt', ({ compiled: c }) => {
-        setCompiled(c);
-        setSavedBuilds([...storage.getGarageState().savedBuilds]);
-      }),
+      engine.events.on('car:rebuilt', ({ compiled: c }) => setCompiled(c)),
       engine.events.on('config:updated', ({ config }) => setBalanceConfig(config)),
       engine.events.on('track:selected', ({ schema }) => setActiveTrack(schema)),
       engine.events.on('lab:overlay-toggled', (ov) =>
         setOverlays((prev) => ({ ...prev, ...ov }))
       ),
-      engine.events.on('economy:updated', ({ credits: cr, ownedPartIds: owned }) => {
-        setCredits(cr);
-        setOwnedPartIds([...owned]);
-      }),
-      engine.events.on('auth:changed', ({ user: u }) => {
-        setUser(u);
-        setSavedBuilds([...storage.getGarageState().savedBuilds]);
-      }),
-      engine.events.on('sync:status', ({ syncing: s }) => setSyncing(s)),
     ];
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [engine, storage]);
+  }, [engine]);
 
   if (!visible || visualMode !== 'lab') return null;
 
   const build = compiled.build;
-  const priceMult = balanceConfig.economy_bias.part_price_mult;
-  const labMode: LabExperienceMode = settings.labMode;
-  const frontWtPct = Math.round(compiled.frontWeightDistributionPct);
-  const rearWtPct = 100 - frontWtPct;
-  const topSpeedVal = formatSpeedFromKph(compiled.estimatedTopSpeedKph, settings.speedUnit);
-  const topSpeedUnit = speedUnitLabel(settings.speedUnit);
+  const mb = compiled.microBench;
+  const unitLabel = speedUnitLabel(settings.speedUnit);
+  const vmaxDisplay = formatSpeedFromKph(
+    mb?.trueVmaxKph ?? compiled.estimatedTopSpeedKph,
+    settings.speedUnit
+  );
 
   const handleUpdateBuild = (next: IVehicleBuildConfig) => {
     engine.updateBuild(next);
   };
 
-  const handleSaveCloud = async () => {
-    const ok = await storage.saveBuildToCloud(build);
-    setSavedBuilds([...storage.getGarageState().savedBuilds]);
-    setSaveToast(ok ? (user ? 'Saved to Cloud D1' : 'Saved Locally') : 'Sync Failed');
-    setTimeout(() => setSaveToast(null), 2200);
-  };
-
-  const handleCreateNewBuild = (next: IVehicleBuildConfig) => {
-    engine.updateBuild(next);
-    setSavedBuilds([...storage.getGarageState().savedBuilds]);
-  };
-
-  const handleSwitchBuild = (buildId: string) => {
-    const found = savedBuilds.find((b) => b.id === buildId);
-    if (found) {
-      engine.updateBuild(found);
+  const handleToggleDrawer = (target: ActiveDrawer) => {
+    if (activeDrawer === target) {
+      setActiveDrawer(null);
+      emitHighlightModule(engine, null);
+      return;
+    }
+    setActiveDrawer(target);
+    if (target && target !== 'bench') {
+      emitHighlightModule(engine, target);
+    } else {
+      emitHighlightModule(engine, null);
     }
   };
 
-  const handleLaunch = (aiEnabled: boolean, modeOverride?: 'practice' | 'time_trial' | 'drift') => {
+  const handleCloseDrawer = () => {
+    setActiveDrawer(null);
+    emitHighlightModule(engine, null);
+  };
+
+  const handleRestoreOe = () => {
+    restoreOeBuildSafe(engine, build.chassisId);
+  };
+
+  const handleExitToShowroom = () => {
+    clearInspectionState();
+    setActiveDrawer(null);
+    onBackToGarage();
+  };
+
+  const handleLaunch = (aiEnabled: boolean, modeOverride?: 'practice' | 'time_trial') => {
+    clearInspectionState();
+    setActiveDrawer(null);
     onLaunchDrive(aiEnabled, modeOverride);
   };
 
-  const selectModule = (mod: PartModuleCategory) => {
-    setActiveModule(mod);
-    setDrawerOpen(true);
-    engine.setLabOverlayOptions({ highlightedModule: mod });
+  const toggleHood = () => {
+    const next = !overlays.hoodOpen;
+    engine.setLabOverlayOptions({ hoodOpen: next });
+    if (next) emitHighlightModule(engine, 'engine');
+    else if (activeDrawer === null || activeDrawer === 'bench') emitHighlightModule(engine, null);
   };
 
-  const isOwned = (id: string) => Boolean(user?.unlockAll) || ownedPartIds.includes(id);
+  const togglePulledWheel = () => {
+    const next = !overlays.pulledWheel;
+    engine.setLabOverlayOptions({ pulledWheel: next });
+    if (next) emitHighlightModule(engine, 'brakes');
+    else if (activeDrawer === null || activeDrawer === 'bench') emitHighlightModule(engine, null);
+  };
 
-  return (
-    <div className="pointer-events-none fixed inset-0 z-10 flex h-[100dvh] flex-col justify-between overflow-hidden">
-      {/* TOP HEADER BAR */}
-      <header
-        className="pointer-events-auto flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0A0C10]/85 px-3 pb-2.5 backdrop-blur-md md:px-4"
-        style={{ paddingTop: 'var(--safe-top)' }}
-      >
-        <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={onBackToGarage}
-            className="flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs font-bold text-slate-200 transition hover:border-cyan-400 hover:text-white"
-          >
-            <ArrowLeft className="h-3.5 w-3.5 text-cyan-400" />
-            <span>Garage</span>
-          </button>
-
-          <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-cyan-400/15 text-cyan-400 ring-1 ring-cyan-400/40">
-              <Wrench className="h-4 w-4" />
-            </div>
-            <div>
-              <div className="text-xs font-black tracking-[0.2em] text-white">MODULUS</div>
-              <div className="text-[10px] font-medium uppercase tracking-wider text-cyan-400">
-                Engineering Lab
-              </div>
-            </div>
-          </div>
-
-          <div className="hidden h-5 w-px bg-slate-800 sm:block" />
-
-          {/* Build Switcher & Rename */}
-          <div className="flex items-center gap-1.5">
-            <select
-              value={build.id}
-              onChange={(e) => handleSwitchBuild(e.target.value)}
-              aria-label="Select saved build"
-              className="max-w-[140px] truncate rounded-md border border-slate-700/80 bg-slate-900/90 px-2 py-1 text-xs font-semibold text-slate-100 focus:border-cyan-400 focus:outline-none sm:max-w-[180px]"
-            >
-              {savedBuilds.map((sb) => (
-                <option key={sb.id} value={sb.id}>
-                  {sb.name}
-                </option>
-              ))}
-            </select>
-
-            <input
-              type="text"
-              value={build.name}
-              onChange={(e) => handleUpdateBuild({ ...build, name: e.target.value })}
-              aria-label="Build name"
-              className="hidden w-36 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1 text-xs text-slate-200 focus:border-cyan-400 focus:outline-none lg:block"
-            />
-
-            <NewCarPicker
-              storage={storage}
-              priceMultiplier={balanceConfig.economy_bias.part_price_mult}
-              onCreate={handleCreateNewBuild}
-              compact
-              className="rounded-md border border-slate-700/80 bg-slate-900/80 p-1.5 text-slate-300 transition hover:border-cyan-400 hover:text-cyan-300"
-            />
-
-            <button
-              type="button"
-              onClick={() => void handleSaveCloud()}
-              className="flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 transition hover:bg-cyan-500/25"
-            >
-              <Save className="h-3 w-3" />
-              <span className="hidden sm:inline">{saveToast ?? 'Save Build'}</span>
-            </button>
+  const renderBenchContent = () => (
+    <div className="space-y-2.5">
+      {/* Honest <2ms Micro-Bench Readout */}
+      <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px]">
+        <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
+          <div className="text-[9px] text-slate-500">0–100 KM/H</div>
+          <div className="text-xs font-bold text-cyan-300">
+            {mb ? `${mb.zeroTo100S.toFixed(2)} s` : '--'}
           </div>
         </div>
-
-        {/* Right Header Status & Actions */}
-        <div className="flex items-center gap-2">
-          <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-mono text-xs font-bold text-emerald-300">
-            {credits.toLocaleString()} CR
+        <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
+          <div className="text-[9px] text-slate-500">TRUE VMAX</div>
+          <div className="text-xs font-bold text-amber-300">
+            {vmaxDisplay} {unitLabel}
           </div>
+        </div>
+        <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
+          <div className="text-[9px] text-slate-500">100–0 BRAKE</div>
+          <div className="text-xs font-bold text-white">
+            {mb ? `${mb.brake100To0M.toFixed(1)} m` : '--'}
+          </div>
+        </div>
+        <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
+          <div className="text-[9px] text-slate-500">STEADY LAT G</div>
+          <div className="text-xs font-bold text-emerald-300">
+            {mb ? `${mb.steadyLatG.toFixed(2)} G` : '--'}
+          </div>
+        </div>
+        <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
+          <div className="text-[9px] text-slate-500">30S WOT TEMP</div>
+          <div
+            className={`text-xs font-bold ${
+              mb && mb.secondsToLimp !== null ? 'text-rose-400' : 'text-emerald-300'
+            }`}
+          >
+            {mb ? `${Math.round(mb.wot30sTempC)}°C` : '--'}
+          </div>
+        </div>
+        <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
+          <div className="text-[9px] text-slate-500">TIME TO LIMP</div>
+          <div
+            className={`text-xs font-bold ${
+              mb && mb.secondsToLimp !== null ? 'text-rose-400' : 'text-emerald-300'
+            }`}
+          >
+            {mb ? (mb.secondsToLimp === null ? 'STABLE' : `${mb.secondsToLimp.toFixed(1)}s`) : '--'}
+          </div>
+        </div>
+      </div>
 
-          <span className="hidden rounded-md border border-slate-700/80 bg-slate-900/80 px-2 py-1 font-mono text-[10px] font-semibold text-cyan-300 sm:inline">
-            {balanceConfig.version_id}
-          </span>
+      {/* Live Dyno */}
+      <DynoChart compiled={compiled} />
 
+      {/* Engineering Warnings */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-400">
+          <span>Engineering Alerts</span>
+          <span className="font-mono">{compiled.warnings.length}</span>
+        </div>
+        {compiled.warnings.length === 0 ? (
+          <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-2 text-[10px] text-emerald-300">
+            All subsystems balanced within safe thermal & mechanical limits.
+          </div>
+        ) : (
+          compiled.warnings.map((w) => (
+            <div
+              key={w.id}
+              className={`rounded-lg border px-2.5 py-1.5 ${
+                w.severity === 'critical'
+                  ? 'border-rose-500/45 bg-rose-500/12 text-rose-200'
+                  : 'border-amber-500/45 bg-amber-500/12 text-amber-200'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-[10px] font-bold">
+                <AlertTriangle className="h-3 w-3 shrink-0" />
+                <span>{w.title}</span>
+              </div>
+              <p className="mt-0.5 text-[10px] leading-snug opacity-90">{w.message}</p>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+
+  const activeModuleMeta =
+    activeDrawer && activeDrawer !== 'bench'
+      ? MODULES.find((m) => m.id === activeDrawer)
+      : null;
+
+  return (
+    <div
+      data-testid="lab-screen"
+      className="pointer-events-none fixed inset-0 z-10 flex h-[100dvh] flex-col overflow-hidden select-none"
+    >
+      {/* SINGLE 40px TOP BAR */}
+      <header
+        data-testid="lab-top-bar"
+        className="pointer-events-auto flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-slate-800/80 bg-[#0A0C10]/90 px-2 backdrop-blur-md"
+        style={{
+          paddingLeft: 'max(var(--safe-left), 8px)',
+          paddingRight: 'max(var(--safe-right), 8px)',
+        }}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
-            onClick={onOpenSettings}
-            className="flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/90 px-2 py-1 text-[11px] font-semibold text-slate-200 transition hover:border-cyan-400"
-            title="Settings"
+            data-testid="lab-back-showroom"
+            onClick={handleExitToShowroom}
+            className="flex min-h-[40px] items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900/90 px-2 text-[11px] font-bold text-slate-200 transition hover:border-cyan-400"
           >
-            <Settings className="h-3.5 w-3.5 text-cyan-400" />
-            <span className="hidden md:inline">Settings</span>
+            <ArrowLeft className="h-3.5 w-3.5 text-cyan-400" />
+            <span className="hidden sm:inline">Showroom</span>
           </button>
 
-          {user?.role === 'admin' && (
-            <button
-              type="button"
-              onClick={() => {
-                window.history.pushState({}, '', '/admin');
-                window.dispatchEvent(new PopStateEvent('popstate'));
-              }}
-              className="flex items-center gap-1 rounded-md border border-rose-500/50 bg-rose-500/15 px-2 py-1 text-[11px] font-bold text-rose-300 transition hover:bg-rose-500/25"
-            >
-              <Shield className="h-3 w-3" />
-              <span className="hidden sm:inline">Admin</span>
-            </button>
-          )}
+          <span className="truncate text-xs font-bold text-white">{compiled.chassisName}</span>
 
           <button
             type="button"
-            onClick={() => engine.events.emit('auth:open-modal', undefined)}
-            className="flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/90 px-2.5 py-1 text-[11px] font-semibold text-slate-200 transition hover:border-cyan-400"
+            data-testid="lab-restore-oe"
+            onClick={handleRestoreOe}
+            title="Restore factory OE specification"
+            className="flex min-h-[40px] shrink-0 items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 text-[10px] font-bold text-amber-200 transition hover:bg-amber-500/25"
           >
-            <Cloud className={`h-3.5 w-3.5 ${syncing ? 'animate-pulse text-amber-400' : 'text-cyan-400'}`} />
-            <span className="max-w-[110px] truncate">
-              {user ? user.email.split('@')[0] : 'Cloud Sync'}
-            </span>
+            <RotateCcw className="h-3 w-3" />
+            <span>Restore OE</span>
+          </button>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            data-testid="lab-toggle-hood"
+            aria-pressed={Boolean(overlays.hoodOpen)}
+            onClick={toggleHood}
+            className={`flex min-h-[40px] items-center gap-1 rounded-lg border px-2 text-[10px] font-bold transition ${
+              overlays.hoodOpen
+                ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                : 'border-slate-700/80 bg-slate-900/80 text-slate-300 hover:text-white'
+            }`}
+          >
+            <Eye className="h-3 w-3" />
+            <span>Hood</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="lab-toggle-wheel"
+            aria-pressed={Boolean(overlays.pulledWheel)}
+            onClick={togglePulledWheel}
+            className={`flex min-h-[40px] items-center gap-1 rounded-lg border px-2 text-[10px] font-bold transition ${
+              overlays.pulledWheel
+                ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                : 'border-slate-700/80 bg-slate-900/80 text-slate-300 hover:text-white'
+            }`}
+          >
+            <Disc className="h-3 w-3" />
+            <span>Wheel</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="Settings"
+            onClick={onOpenSettings}
+            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border border-slate-700/80 bg-slate-900/90 text-slate-200 transition hover:border-cyan-400"
+          >
+            <Settings className="h-3.5 w-3.5 text-cyan-400" />
+          </button>
+
+          <button
+            type="button"
+            data-testid="lab-drive-cta"
+            onClick={() => setCircuitModalOpen(true)}
+            className="flex min-h-[40px] items-center gap-1 rounded-lg bg-cyan-400 px-3 text-[11px] font-black uppercase tracking-wider text-slate-950 transition hover:bg-cyan-300"
+          >
+            <Play className="h-3 w-3 fill-current" />
+            <span>Drive</span>
           </button>
         </div>
       </header>
 
-      {/* MIDDLE WORKSPACE (Leaves center 3D viewport open for free camera orbit!) */}
-      <div className="pointer-events-none relative flex min-h-0 flex-1 items-stretch justify-between gap-3 p-3">
-        {/* LEFT DOCK: Beginner & Advanced Lab Customizer */}
-        <aside className="pointer-events-auto flex max-h-full w-full max-w-[360px] flex-col overflow-hidden rounded-2xl border border-slate-800/90 bg-[#0A0D14]/88 shadow-2xl backdrop-blur-md">
-          {/* Drawer Toggle + Beginner / Advanced Switch */}
-          <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-3 py-2">
-            <div className="flex rounded-lg border border-slate-800 bg-[#070A0F] p-0.5 text-[10px] font-bold uppercase">
-              {(['beginner', 'advanced'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => updatePlayerSettings({ labMode: m })}
-                  className={`rounded-md px-2.5 py-1 transition ${
-                    labMode === m
-                      ? 'bg-cyan-500/20 text-cyan-200'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {m}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={() => setDrawerOpen((v) => !v)}
-              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold text-slate-400 hover:bg-slate-800 hover:text-white"
-            >
-              {drawerOpen ? (
-                <>
-                  <span>Orbit View</span>
-                  <ChevronUp className="h-3.5 w-3.5" />
-                </>
-              ) : (
-                <>
-                  <span>Expand</span>
-                  <ChevronDown className="h-3.5 w-3.5" />
-                </>
-              )}
-            </button>
-          </div>
+      {/* BODY: 48px Left Vertical Icon Rail + Mutually Exclusive 296px Edge Drawer + Open 3D Studio */}
+      <div className="pointer-events-none relative flex min-h-0 flex-1 items-stretch">
+        {/* 48px LEFT VERTICAL ICON RAIL */}
+        <nav
+          data-testid="lab-icon-rail"
+          aria-label="Lab modules"
+          className="pointer-events-auto flex w-12 shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r border-slate-800/80 bg-[#080B10]/92 py-1 backdrop-blur-md"
+          style={{ paddingLeft: 'var(--safe-left)' }}
+        >
+          {MODULES.map((m) => {
+            const Icon = m.icon;
+            const active = activeDrawer === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                aria-label={m.label}
+                aria-pressed={active}
+                data-testid={`lab-rail-${m.id}`}
+                onClick={() => handleToggleDrawer(m.id)}
+                className={`flex h-10 w-10 shrink-0 flex-col items-center justify-center rounded-lg text-[8px] font-bold transition ${
+                  active
+                    ? 'bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/60'
+                    : 'text-slate-400 hover:bg-slate-800/80 hover:text-white'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{m.short}</span>
+              </button>
+            );
+          })}
 
-          {/* 8 Module Tabs (Advanced Lab only) */}
-          {labMode === 'advanced' && (
-            <div className="grid grid-cols-4 gap-1 border-b border-slate-800/80 bg-[#080B10] p-1.5">
-              {MODULES.map((m) => {
-                const Icon = m.icon;
-                const active = activeModule === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => selectModule(m.id)}
-                    onMouseEnter={() => engine.setLabOverlayOptions({ highlightedModule: m.id })}
-                    onMouseLeave={() =>
-                      engine.setLabOverlayOptions({ highlightedModule: activeModule })
-                    }
-                    className={`flex flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[10px] font-semibold transition ${
-                      active
-                        ? 'bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/60'
-                        : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span className="truncate">{m.short}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          <div className="my-0.5 h-px w-7 bg-slate-800" />
 
-          {/* Scrollable Module Controls */}
-          {drawerOpen && (
+          <button
+            type="button"
+            aria-label="Micro-Bench Telemetry"
+            aria-pressed={activeDrawer === 'bench'}
+            data-testid="lab-rail-bench"
+            onClick={() => handleToggleDrawer('bench')}
+            className={`flex h-10 w-10 shrink-0 flex-col items-center justify-center rounded-lg text-[8px] font-bold transition ${
+              activeDrawer === 'bench'
+                ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/60'
+                : 'text-slate-400 hover:bg-slate-800/80 hover:text-white'
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            <span>Bench</span>
+          </button>
+        </nav>
+
+        {/* MUTUALLY EXCLUSIVE 296px EDGE DRAWER (Module Editor OR Micro-Bench) */}
+        {activeDrawer !== null && (
+          <aside
+            data-testid="lab-edge-drawer"
+            className="pointer-events-auto flex max-h-full w-[280px] shrink-0 flex-col overflow-hidden border-r border-slate-800/90 bg-[#0A0D14]/92 shadow-2xl backdrop-blur-md sm:w-[296px]"
+          >
+            <div className="flex h-10 shrink-0 items-center justify-between border-b border-slate-800 px-3">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-300">
+                {activeDrawer === 'bench'
+                  ? 'Honest Micro-Bench'
+                  : activeModuleMeta?.label ?? activeDrawer}
+              </span>
+              <button
+                type="button"
+                aria-label="Close drawer"
+                data-testid="lab-drawer-close"
+                onClick={handleCloseDrawer}
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
             <div className="flex-1 overflow-y-auto p-3">
-              {labMode === 'beginner' ? (
-                <BeginnerLabPanel
-                  build={build}
-                  compiled={compiled}
-                  balanceConfig={balanceConfig}
-                  speedUnit={settings.speedUnit}
-                  isOwned={isOwned}
-                  onPurchase={(id) => storage.purchaseItem(id)}
-                  onChangeBuild={handleUpdateBuild}
-                  onSwitchToAdvanced={() => updatePlayerSettings({ labMode: 'advanced' })}
-                />
+              {activeDrawer === 'bench' ? (
+                renderBenchContent()
               ) : (
                 <ModuleEditor
-                  activeModule={activeModule}
+                  activeModule={activeDrawer}
                   build={build}
-                  priceMult={priceMult}
-                  isOwned={isOwned}
-                  onPurchase={(id) => storage.purchaseItem(id)}
                   onChangeBuild={handleUpdateBuild}
                 />
               )}
             </div>
-          )}
-        </aside>
+          </aside>
+        )}
 
-        {/* RIGHT DOCK: Gamified Telemetry Widgets (Desktop / Tablet) */}
-        <aside className="pointer-events-auto hidden max-h-full w-[340px] flex-col overflow-hidden rounded-2xl border border-slate-800/90 bg-[#0A0D14]/88 shadow-2xl backdrop-blur-md lg:flex">
-          <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-200">
-              Engineering Telemetry
-            </span>
-            <button
-              type="button"
-              onClick={() => setTelemetryOpen((v) => !v)}
-              className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
-              aria-label="Toggle telemetry panel"
-            >
-              {telemetryOpen ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
-            </button>
-          </div>
+        {/* Open Center 3D Turntable Space */}
+        <div className="flex-1" />
 
-          {telemetryOpen && (
-            <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
-              {/* Compact Spec Strip */}
-              <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]">
-                <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
-                  <div className="text-[9px] text-slate-500">MASS</div>
-                  <div className="text-xs font-bold text-white">
-                    {compiled.totalMassKg.toFixed(0)} kg
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
-                  <div className="text-[9px] text-slate-500">POWER</div>
-                  <div className="text-xs font-bold text-cyan-300">
-                    {compiled.peakPowerHp.toFixed(0)} HP
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
-                  <div className="text-[9px] text-slate-500">TOP SPD</div>
-                  <div className="text-xs font-bold text-amber-300">
-                    {topSpeedVal} {topSpeedUnit.toLowerCase()}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
-                  <div className="text-[9px] text-slate-500">F / R WT</div>
-                  <div className="text-xs font-bold text-slate-200">
-                    {frontWtPct}/{rearWtPct}%
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
-                  <div className="text-[9px] text-slate-500">CG HEIGHT</div>
-                  <div className="text-xs font-bold text-slate-200">
-                    {(compiled.cgHeightM * 1000).toFixed(0)} mm
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2">
-                  <div className="text-[9px] text-slate-500">P/W RATIO</div>
-                  <div className="text-xs font-bold text-emerald-300">
-                    {compiled.pwrRatioHpPerKg.toFixed(2)}
-                  </div>
-                </div>
-              </div>
-
-              {/* Widget 1: Spider-Balance Diamond */}
-              <SpiderChart spider={compiled.spider} />
-
-              {/* Widget 2: Live Virtual Dyno */}
-              <DynoChart compiled={compiled} />
-
-              {/* Widget 4: Plain-English Warning Badges */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-300">
-                  <span>Engineering Alerts</span>
-                  <span className="font-mono text-[10px] text-slate-500">
-                    {compiled.warnings.length} active
-                  </span>
-                </div>
-                {compiled.warnings.length === 0 ? (
-                  <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-2 text-[11px] text-emerald-300">
-                    All mechanical, aero, and thermal subsystems balanced within safe limits.
-                  </div>
-                ) : (
-                  compiled.warnings.map((w) => {
-                    const tone =
-                      w.severity === 'critical'
-                        ? 'border-rose-500/45 bg-rose-500/12 text-rose-200'
-                        : w.severity === 'warning'
-                        ? 'border-amber-500/45 bg-amber-500/12 text-amber-200'
-                        : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200';
-                    return (
-                      <div key={w.id} className={`rounded-lg border px-2.5 py-2 ${tone}`}>
-                        <div className="flex items-center gap-1.5 text-[11px] font-bold">
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                          <span>{w.title}</span>
-                        </div>
-                        <p className="mt-0.5 text-[10px] leading-relaxed opacity-90">
-                          {w.message}
-                        </p>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
+        {/* Desktop-only (>=1024px) Right Micro-Bench Dock (never rendered on mobile landscape) */}
+        {activeDrawer !== 'bench' && (
+          <aside className="pointer-events-auto hidden max-h-full w-[300px] shrink-0 flex-col overflow-hidden border-l border-slate-800/90 bg-[#0A0D14]/88 backdrop-blur-md lg:flex">
+            <div className="flex h-10 shrink-0 items-center justify-between border-b border-slate-800 px-3">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-200">
+                Honest Micro-Bench
+              </span>
+              <span className="font-mono text-[10px] text-cyan-300">
+                {Math.round(compiled.peakPowerHp)} HP · {Math.round(compiled.totalMassKg)} kg
+              </span>
             </div>
-          )}
-        </aside>
+            <div className="flex-1 overflow-y-auto p-3">{renderBenchContent()}</div>
+          </aside>
+        )}
       </div>
-
-      {/* BOTTOM STUDIO OVERLAY & LAUNCH BAR */}
-      <footer
-        className="pointer-events-auto flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 bg-[#0A0C10]/88 px-3 pt-2.5 backdrop-blur-md md:px-4"
-        style={{ paddingBottom: 'var(--safe-bottom)' }}
-      >
-        {/* Widget 3: 3D Studio Overlay Bar */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => engine.setLabOverlayOptions({ wireframe: !overlays.wireframe })}
-            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition ${
-              overlays.wireframe
-                ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
-                : 'border-slate-700/80 bg-slate-900/80 text-slate-400 hover:text-white'
-            }`}
-          >
-            <Layers className="h-3.5 w-3.5" />
-            <span>X-Ray</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => engine.setLabOverlayOptions({ cgSphere: !overlays.cgSphere })}
-            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition ${
-              overlays.cgSphere
-                ? 'border-amber-400 bg-amber-500/20 text-amber-200'
-                : 'border-slate-700/80 bg-slate-900/80 text-slate-400 hover:text-white'
-            }`}
-          >
-            <Target className="h-3.5 w-3.5" />
-            <span>
-              CG {frontWtPct}/{rearWtPct} · {(compiled.cgHeightM * 1000).toFixed(0)}mm
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => engine.setLabOverlayOptions({ aeroVectors: !overlays.aeroVectors })}
-            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition ${
-              overlays.aeroVectors
-                ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
-                : 'border-slate-700/80 bg-slate-900/80 text-slate-400 hover:text-white'
-            }`}
-          >
-            <Wind className="h-3.5 w-3.5" />
-            <span>
-              Aero {compiled.aeroBalanceFrontPct.toFixed(0)}% F
-            </span>
-          </button>
-        </div>
-
-        {/* Circuit Picker + Launch CTAs */}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setCircuitModalOpen(true)}
-            className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900/90 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-cyan-400"
-          >
-            <Trophy className="h-3.5 w-3.5 text-amber-400" />
-            <span className="max-w-[140px] truncate">{activeTrack.name}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleLaunch(true)}
-            className="flex items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-500/15 px-3 py-1.5 text-xs font-bold uppercase tracking-wider text-amber-300 transition hover:bg-amber-500/25"
-          >
-            <Bot className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">AI Benchmark</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setCircuitModalOpen(true)}
-            className="flex items-center gap-1.5 rounded-lg bg-cyan-400 px-4 py-1.5 text-xs font-black uppercase tracking-wider text-slate-950 shadow-[0_0_20px_rgba(0,240,255,0.3)] transition hover:bg-cyan-300"
-          >
-            <Play className="h-3.5 w-3.5 fill-current" />
-            <span>Choose course</span>
-          </button>
-        </div>
-      </footer>
 
       <CircuitModal
         open={circuitModalOpen}

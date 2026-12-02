@@ -1,14 +1,20 @@
 import {
   CURRENT_PHYSICS_VERSION,
   CURRENT_RULESET_VERSION,
+  OFF_TRACK_GRACE_M,
+  OFF_TRACK_GRACE_TICKS,
+  WALL_SKIP_IMPACT_THRESHOLD,
   type ILapFinishedEvent,
   type ILapInvalidatedEvent,
+  type InputSourceKind,
   type IRulesetVersionKey,
   type ISectorSplitEvent,
   type ITrackCollisionHandle,
   type ITrackTimingGate,
   type ITrackVersionMeta,
+  type IVehicleImpactPulse,
   type LapInvalidationReason,
+  type LeaderboardBuildClass,
   type SessionMode,
   type StartTimingMode,
   type Vec3,
@@ -23,6 +29,7 @@ export interface ILapSectorTimerOptions {
   offTrackMarginM?: number;
   offTrackGraceTicks?: number;
   wrongWayGraceTicks?: number;
+  wallSkipImpactThreshold?: number;
   verificationLevel?: VerificationLevel;
 }
 
@@ -37,9 +44,13 @@ export interface ITimingVehicleStepInput {
   buildId: string;
   buildSchemaVersion: number;
   buildContentHash?: string;
+  buildClass?: LeaderboardBuildClass;
+  inputSource?: InputSourceKind;
   chassisId: string;
   pwrRatio: number;
   isAiAssisted: boolean;
+  /** Optional latest impact pulse for `'wall_skip'` invalidation (`intensity01 >= 0.25`). */
+  lastImpact?: IVehicleImpactPulse | null;
 }
 
 export interface IVehicleTimingState {
@@ -76,6 +87,7 @@ interface InternalVehicleTiming extends IVehicleTimingState {
   sectorStartTimeMs: number;
   sectorValid: boolean;
   wrongWayTicks: number;
+  lastProcessedImpactSeq: number;
   crossedIntermediateSinceReset: boolean;
   invalidReasonSet: Set<LapInvalidationReason>;
   gatesCrossedThisLap: Set<number>;
@@ -114,6 +126,7 @@ export class LapSectorTimer {
   private offTrackMarginM: number;
   private offTrackGraceTicks: number;
   private wrongWayGraceTicks: number;
+  private wallSkipImpactThreshold: number;
   private verificationLevel: VerificationLevel;
   private requiredGateMask: number;
   private vehicles = new Map<string, InternalVehicleTiming>();
@@ -133,17 +146,19 @@ export class LapSectorTimer {
 
     this.startTimingMode = options.startTimingMode ?? 'standing_on_launch';
     this.sessionMode = options.sessionMode ?? 'practice';
+    const rawWeather = options.ruleset?.weatherKey;
     this.ruleset = {
       physicsVersion: options.ruleset?.physicsVersion ?? CURRENT_PHYSICS_VERSION,
       rulesetVersion: options.ruleset?.rulesetVersion ?? CURRENT_RULESET_VERSION,
       balanceVersionId: options.ruleset?.balanceVersionId ?? 'v1.0.0',
-      weatherKey: options.ruleset?.weatherKey ?? 'dry',
+      weatherKey: !rawWeather || rawWeather === 'clear_dry' ? 'dry' : rawWeather,
       assistPreset: options.ruleset?.assistPreset ?? 'beginner',
       transmissionMode: options.ruleset?.transmissionMode ?? 'auto',
     };
-    this.offTrackMarginM = options.offTrackMarginM ?? 2.5;
-    this.offTrackGraceTicks = options.offTrackGraceTicks ?? 120;
+    this.offTrackMarginM = options.offTrackMarginM ?? OFF_TRACK_GRACE_M;
+    this.offTrackGraceTicks = options.offTrackGraceTicks ?? OFF_TRACK_GRACE_TICKS;
     this.wrongWayGraceTicks = options.wrongWayGraceTicks ?? 240;
+    this.wallSkipImpactThreshold = options.wallSkipImpactThreshold ?? WALL_SKIP_IMPACT_THRESHOLD;
     this.verificationLevel = options.verificationLevel ?? 'local';
 
     // All intermediate gates (1..K-1) must be hit in order for a valid lap
@@ -163,7 +178,43 @@ export class LapSectorTimer {
   }
 
   public setRuleset(partial: Partial<IRulesetVersionKey>): void {
-    this.ruleset = { ...this.ruleset, ...partial };
+    const next = { ...this.ruleset, ...partial };
+    if (!next.weatherKey || next.weatherKey === 'clear_dry') {
+      next.weatherKey = 'dry';
+    }
+    this.ruleset = next;
+  }
+
+  /**
+   * Explicitly records a wall/barrier impact pulse for `'wall_skip'` invalidation (`>= 0.25`).
+   * Can be invoked directly from collision callbacks or automatically via `stepVehicle({ lastImpact })`.
+   */
+  public recordImpact(
+    vehicleId: string,
+    impact: IVehicleImpactPulse,
+    tick?: number
+  ): ILapInvalidatedEvent | null {
+    const v = this.vehicles.get(vehicleId);
+    if (!v) return null;
+    if (impact.seq <= v.lastProcessedImpactSeq) return null;
+    v.lastProcessedImpactSeq = impact.seq;
+    if (!v.lapArmed) return null;
+    if (impact.intensity01 < this.wallSkipImpactThreshold) return null;
+
+    v.lapValid = false;
+    v.sectorValid = false;
+    if (!v.invalidReasonSet.has('wall_skip')) {
+      v.invalidReasonSet.add('wall_skip');
+      v.invalidReasons.push('wall_skip');
+      return {
+        vehicleId,
+        tick: tick ?? impact.tick,
+        lapNumber: v.lapNumber,
+        sectorIndex: v.sectorIndex,
+        reason: 'wall_skip',
+      };
+    }
+    return null;
   }
 
   /**
@@ -246,6 +297,7 @@ export class LapSectorTimer {
       sectorStartTimeMs: 0,
       sectorValid: true,
       wrongWayTicks: 0,
+      lastProcessedImpactSeq: existing?.lastProcessedImpactSeq ?? -1,
       crossedIntermediateSinceReset: false,
       invalidReasonSet: new Set<LapInvalidationReason>(),
       gatesCrossedThisLap: new Set<number>(),
@@ -295,7 +347,7 @@ export class LapSectorTimer {
       v.peakSpeedKph = input.speedMs * 3.6;
     }
 
-    // 3. Off-track & wrong-way validation (only while armed)
+    // 3. Off-track, wall_skip & wrong-way validation
     const addInvalidation = (reason: LapInvalidationReason) => {
       v!.lapValid = false;
       v!.sectorValid = false;
@@ -311,6 +363,13 @@ export class LapSectorTimer {
         });
       }
     };
+
+    if (input.lastImpact && input.lastImpact.seq > v.lastProcessedImpactSeq) {
+      v.lastProcessedImpactSeq = input.lastImpact.seq;
+      if (v.lapArmed && input.lastImpact.intensity01 >= this.wallSkipImpactThreshold) {
+        addInvalidation('wall_skip');
+      }
+    }
 
     if (v.lapArmed) {
       const halfWidth = closest.sample.widthM * 0.5;
@@ -432,6 +491,8 @@ export class LapSectorTimer {
           buildId: input.buildId,
           buildSchemaVersion: input.buildSchemaVersion,
           buildContentHash: input.buildContentHash,
+          buildClass: input.buildClass,
+          inputSource: input.inputSource,
           chassisId: input.chassisId,
           pwrRatio: input.pwrRatio,
           lapNumber: v.lapNumber,

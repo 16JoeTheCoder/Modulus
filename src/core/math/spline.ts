@@ -31,6 +31,18 @@ export interface ISplineSample {
 export const TRACK_KERB_WIDTH_M = 1.05;
 export const TRACK_RUNOFF_WIDTH_M = 5.4;
 
+export function resolveTrackKerbWidthM(schema: ITrackSplineSchema): number {
+  return typeof schema.kerbWidthM === 'number' && Number.isFinite(schema.kerbWidthM)
+    ? Math.max(0, schema.kerbWidthM)
+    : TRACK_KERB_WIDTH_M;
+}
+
+export function resolveTrackRunoffWidthM(schema: ITrackSplineSchema): number {
+  return typeof schema.runoffWidthM === 'number' && Number.isFinite(schema.runoffWidthM)
+    ? Math.max(0.5, schema.runoffWidthM)
+    : TRACK_RUNOFF_WIDTH_M;
+}
+
 /** Maximum allowed 3D arc-length spacing between adjacent spline samples on any course. */
 export const MAX_SAMPLE_STEP_M = 2.0;
 const TARGET_STRAIGHT_STEP_M = 1.85;
@@ -152,6 +164,9 @@ export function computeTrackGeometryHash(
     v: trackVersion,
     closed: schema.closed,
     w: schema.defaultWidthM,
+    kw: resolveTrackKerbWidthM(schema),
+    rw: resolveTrackRunoffWidthM(schema),
+    bp: schema.barrierProfile ?? 'welded_armco',
     sf: schema.sectorFractions,
     n: sampleCount,
     m: samplingMode,
@@ -165,6 +180,7 @@ export function computeTrackGeometryHash(
       Boolean(p.kerbRight),
     ]),
     surf: schema.surfaceZones ?? null,
+    wz: schema.widthZones ?? null,
   });
 
   let h = 2166136261;
@@ -404,6 +420,8 @@ export function basisToQuaternion(left: Vec3, up: Vec3, forward: Vec3): Quat {
  */
 export class TrackSpline {
   public readonly schema: ITrackSplineSchema;
+  public readonly kerbWidthM: number;
+  public readonly runoffWidthM: number;
   public readonly sampleCount: number;
   public readonly samplingMode: 'adaptive' | 'uniform';
   public readonly samples: ISplineSample[];
@@ -414,6 +432,8 @@ export class TrackSpline {
 
   constructor(schema: ITrackSplineSchema, sampleCount?: number) {
     this.schema = schema;
+    this.kerbWidthM = resolveTrackKerbWidthM(schema);
+    this.runoffWidthM = resolveTrackRunoffWidthM(schema);
     this.sectors = resolveTrackSectors(schema);
     this.zones = resolveTrackZones(schema);
 
@@ -483,7 +503,21 @@ export class TrackSpline {
       const w1 = p1.widthM ?? schema.defaultWidthM;
       const w2 = p2.widthM ?? schema.defaultWidthM;
       const w3 = p3.widthM ?? schema.defaultWidthM;
-      const widthM = Math.max(6, catmullRomScalar(w0, w1, w2, w3, u));
+      let widthM = Math.max(5.5, catmullRomScalar(w0, w1, w2, w3, u));
+      if (schema.widthZones && schema.widthZones.length > 0) {
+        for (let wzIdx = 0; wzIdx < schema.widthZones.length; wzIdx++) {
+          const wz = schema.widthZones[wzIdx];
+          if (isProgressInSpan(t, wz.startT, wz.endT)) {
+            const blendSpan = 0.008;
+            const dStart = ((t - wz.startT) % 1 + 1) % 1;
+            const dEnd = ((wz.endT - t) % 1 + 1) % 1;
+            const edgeFade = Math.min(1, Math.min(dStart, dEnd) / blendSpan);
+            const smoothFade = edgeFade * edgeFade * (3 - 2 * edgeFade);
+            widthM = widthM + (Math.max(5.5, wz.widthM) - widthM) * smoothFade;
+            break;
+          }
+        }
+      }
 
       if (prevPos) {
         cumulativeDist += Math.hypot(
@@ -537,10 +571,16 @@ export class TrackSpline {
       const signedCurvature = curvature * turnSign;
 
       // Auto-derive subtle apex kerbs on tight tarmac bends when route JSON omits kerb flags,
-      // while keeping passing zones and straights completely clear.
-      let kerbLeft = s.kerbLeft;
-      let kerbRight = s.kerbRight;
-      if (!hasExplicitKerbs && !s.inPassingZone && s.surface === 'tarmac' && curvature >= 0.015) {
+      // while keeping passing zones, straights, and kerbWidthM===0 tracks completely clear.
+      let kerbLeft = this.kerbWidthM > 0 ? s.kerbLeft : false;
+      let kerbRight = this.kerbWidthM > 0 ? s.kerbRight : false;
+      if (
+        this.kerbWidthM > 0 &&
+        !hasExplicitKerbs &&
+        !s.inPassingZone &&
+        s.surface === 'tarmac' &&
+        curvature >= 0.015
+      ) {
         if (signedCurvature < 0) kerbLeft = true;
         else kerbRight = true;
       }
@@ -795,7 +835,7 @@ export class TrackSpline {
 
     return rawGates.map((g, gateIndex) => {
       const s = this.sampleAtProgress(g.t);
-      const halfWidthM = s.widthM * 0.5 + TRACK_KERB_WIDTH_M + TRACK_RUNOFF_WIDTH_M;
+      const halfWidthM = s.widthM * 0.5 + this.kerbWidthM + this.runoffWidthM;
       return {
         gateIndex,
         kind: g.kind,

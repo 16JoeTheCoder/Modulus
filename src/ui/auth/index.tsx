@@ -33,9 +33,8 @@ interface GoogleIdentity {
 export function AuthModal({ engine, storage }: IAuthModalProps) {
   const [open, setOpen] = useState(false);
   const [user, setUser] = useState<IAuthUser | null>(() => storage.getUser());
-  const [credits, setCredits] = useState<number>(() => storage.getCredits());
-  const [ownedCount, setOwnedCount] = useState<number>(
-    () => storage.getGarageState().ownedPartIds.length
+  const [savedCount, setSavedCount] = useState<number>(
+    () => storage.getGarageState().savedBuilds.length
   );
 
   const [step, setStep] = useState<AuthStep>('email');
@@ -49,8 +48,7 @@ export function AuthModal({ engine, storage }: IAuthModalProps) {
   useEffect(() => {
     const unsubOpen = engine.events.on('auth:open-modal', () => {
       setUser(storage.getUser());
-      setCredits(storage.getCredits());
-      setOwnedCount(storage.getGarageState().ownedPartIds.length);
+      setSavedCount(storage.getGarageState().savedBuilds.length);
       setError(null);
       setInfo(null);
       setOpen(true);
@@ -58,17 +56,17 @@ export function AuthModal({ engine, storage }: IAuthModalProps) {
 
     const unsubAuth = engine.events.on('auth:changed', ({ user: nextUser }) => {
       setUser(nextUser);
+      setSavedCount(storage.getGarageState().savedBuilds.length);
     });
 
-    const unsubEcon = engine.events.on('economy:updated', ({ credits: c, ownedPartIds }) => {
-      setCredits(c);
-      setOwnedCount(ownedPartIds.length);
+    const unsubBuild = engine.events.on('car:rebuilt', () => {
+      setSavedCount(storage.getGarageState().savedBuilds.length);
     });
 
     return () => {
       unsubOpen();
       unsubAuth();
-      unsubEcon();
+      unsubBuild();
     };
   }, [engine, storage]);
 
@@ -326,19 +324,19 @@ export function AuthModal({ engine, storage }: IAuthModalProps) {
                 <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[#1E2532]">
                   <div className="rounded-lg bg-[#12161F] border border-[#1E2532] p-3">
                     <div className="text-[10px] uppercase tracking-wider text-slate-400">
-                      Synced Credits
+                      Catalog Access
                     </div>
                     <div className="text-lg font-mono font-bold text-[#00F0FF] mt-0.5">
-                      {credits.toLocaleString()} <span className="text-xs text-slate-400">CR</span>
+                      ALL OE
                     </div>
                   </div>
                   <div className="rounded-lg bg-[#12161F] border border-[#1E2532] p-3">
                     <div className="text-[10px] uppercase tracking-wider text-slate-400">
-                      Owned Parts
+                      Saved Builds
                     </div>
                     <div className="text-lg font-mono font-bold text-slate-100 mt-0.5 flex items-center gap-1.5">
                       <Wrench className="w-4 h-4 text-[#F59E0B]" />
-                      {user.unlockAll ? 'ALL' : ownedCount}
+                      {savedCount}
                     </div>
                   </div>
                 </div>

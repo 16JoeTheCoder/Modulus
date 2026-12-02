@@ -1,8 +1,11 @@
 import type * as THREE from 'three';
 import type {
   AssistPreset,
+  ControlSettings,
+  CookedCause,
   IFixedStepInputFrame,
   ILapInvalidatedEvent,
+  InputSourceKind,
   ITrackCollisionHandle,
   ITrackRenderHandle,
   IVehicleCollisionHandle,
@@ -10,13 +13,21 @@ import type {
   IVehicleRenderHandle,
   IVehicleStateSnapshot,
   LapInvalidationReason,
+  LeaderboardBuildClass,
   SessionMode,
   TransmissionMode,
   VerificationLevel,
 } from '../../contracts/simulation';
 import type { IGlobalBalanceConfig } from './balance';
 import type { ITrackSplineSchema, PartModuleCategory, Quat, Vec3 } from './content';
-import type { ICompiledVehicle, IInputState, IVehicleBuildConfig, IVehicleRuntimeState } from './vehicle';
+import type {
+  ICompiledVehicle,
+  IInputState,
+  ILapTelemetryPeaks,
+  IMechanicDiagnosis,
+  IVehicleBuildConfig,
+  IVehicleRuntimeState,
+} from './vehicle';
 import type { TrackSpline } from '../math/spline';
 
 export type VisualMode = 'lab' | 'track';
@@ -91,6 +102,9 @@ export interface ILapFinishedPayload {
   physicsVersion?: string;
   rulesetVersion?: string;
   buildSchemaVersion?: number;
+  buildContentHash?: string;
+  buildClass?: LeaderboardBuildClass;
+  inputSource?: InputSourceKind;
   sectorNames?: string[];
   deltaToBestLapMs?: number | null;
   isPersonalBest?: boolean;
@@ -99,6 +113,19 @@ export interface ILapFinishedPayload {
   orderedCheckpointsHit?: number[];
   peakSpeedMs?: number;
   verificationLevel?: VerificationLevel;
+  telemetryPeaks?: ILapTelemetryPeaks;
+  mechanicDiagnosis?: IMechanicDiagnosis | null;
+}
+
+/** Emitted on transition into terminal `COOKED BEYOND REPAIR` DNF state (03_SPEC §3 & 06_SPEC §2). */
+export interface IVehicleCookedPayload {
+  reason: CookedCause;
+  vehicleId?: string;
+  tick?: number;
+  engineTempC?: number;
+  frameIntegrity?: number;
+  drivelineDamage?: number;
+  fuelLiters?: number;
 }
 
 export interface ITrackGeometryData {
@@ -123,6 +150,7 @@ export interface IAuthUser {
   id: string;
   email: string;
   role: 'player' | 'admin';
+  /** @deprecated Abolished in v2; retained only for untouched Worker auth/DB serialization. */
   credits: number;
   unlockAll: boolean;
 }
@@ -133,12 +161,23 @@ export interface EngineEventMap {
   'camera:preset': { preset: CameraPreset };
   'sim:paused': { paused: boolean };
   'assists:changed': IDrivingAssistConfig;
-  'lab:overlay-toggled': { wireframe: boolean; cgSphere: boolean; aeroVectors: boolean };
+  'controls:changed': { settings: ControlSettings };
+  'lab:overlay-toggled': {
+    wireframe: boolean;
+    cgSphere: boolean;
+    aeroVectors: boolean;
+    hoodOpen?: boolean;
+    pulledWheel?: boolean;
+  };
   'lab:highlight-module': { module: PartModuleCategory | null };
+  'lab:highlightModule': { module: PartModuleCategory | null };
+  'lab:restoreOe': { chassisId?: string; build?: IVehicleBuildConfig };
+  'lab:restore-oe': { chassisId?: string; build?: IVehicleBuildConfig };
   'car:build-updated': { build: IVehicleBuildConfig; compiled: ICompiledVehicle };
   'car:rebuilt': { compiled: ICompiledVehicle };
   'vehicle:reset': { position: Vec3; rotation: Quat };
   'vehicle:impact': IVehicleImpactPulse;
+  'vehicle:cooked': IVehicleCookedPayload;
   'track:selected': { trackId: string; schema: ITrackSplineSchema };
   'track:built': { geometry: ITrackGeometryData };
   'lap:finished': ILapFinishedPayload;
@@ -146,9 +185,12 @@ export interface EngineEventMap {
   'sector:split': ISectorSplitPayload;
   'config:updated': { config: IGlobalBalanceConfig };
   'ai:toggled': { enabled: boolean };
+  'webgl:context-lost': undefined;
+  'webgl:context-restored': undefined;
   'auth:open-modal': undefined;
   'auth:changed': { user: IAuthUser | null };
   'sync:status': { syncing: boolean; lastSyncedAt: string | null; error: string | null };
+  /** @deprecated Abolished in v2; retained as harmless alias while Wave 1B cleans legacy callers. */
   'economy:updated': { credits: number; ownedPartIds: string[] };
 }
 
@@ -170,6 +212,10 @@ export interface ILabOverlayOptions {
   cgSphere: boolean;
   aeroVectors: boolean;
   highlightedModule: PartModuleCategory | null;
+  /** Open-Hood Lab inspection toggle (`05_SPEC` §3). */
+  hoodOpen?: boolean;
+  /** Pulled-Wheel rotor/caliper/suspension Lab inspection toggle (`05_SPEC` §3). */
+  pulledWheel?: boolean;
 }
 
 export interface IEngineContext {
@@ -177,7 +223,7 @@ export interface IEngineContext {
   readonly scene: THREE.Scene;
   readonly camera: THREE.PerspectiveCamera;
   readonly renderer: THREE.WebGLRenderer | null;
-  readonly canvas: HTMLCanvasElement | null;
+  readonly canvas: THREE.WebGLRenderer['domElement'] | null;
 
   getVisualMode(): VisualMode;
   setVisualMode(mode: VisualMode): void;
@@ -191,6 +237,7 @@ export interface IEngineContext {
 
   getCompiledVehicle(): ICompiledVehicle;
   updateBuild(build: IVehicleBuildConfig): ICompiledVehicle;
+  restoreOeBuild?(chassisId?: string): ICompiledVehicle;
 
   getActiveTrack(): ITrackSplineSchema;
   selectTrack(trackId: string): void;
@@ -221,13 +268,15 @@ export interface IEngineContext {
   getDrivingAssists(): IDrivingAssistConfig;
   setKeyBindings(partial: Partial<IKeyBindings>): void;
   getKeyBindings(): IKeyBindings;
+  getControlSettings?(): ControlSettings;
+  setControlSettings?(patch: Partial<ControlSettings>): void;
 
   resetVehicleToStart(): void;
   setAiEnabled(enabled: boolean): void;
 }
 
 /**
- * Core Locked Plugin Contract (ARCHITECTURE.md Section 3)
+ * Core Locked Plugin Contract
  */
 export interface IModulusPlugin {
   readonly id: string;

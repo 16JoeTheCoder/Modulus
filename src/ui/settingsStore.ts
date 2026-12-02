@@ -1,10 +1,16 @@
-import type { AssistPreset, TransmissionMode } from '../contracts/simulation';
-import { STEERING_WHEELS, type SteeringWheelStyle } from './steeringWheels';
+import {
+  DEFAULT_CONTROL_SETTINGS,
+  type AssistPreset,
+  type ControlKeyBindings,
+  type ControlSettings,
+  type InputSourceKind,
+  type LeaderboardBuildClass,
+  type TransmissionMode,
+} from '../contracts/simulation';
 
 export type SpeedUnit = 'mph' | 'kph';
 export type ExtendedCameraPreset = 'cockpit' | 'hood' | 'chase' | 'orbit';
 export type MotionPreset = 'reduced' | 'standard' | 'dynamic';
-export type LabExperienceMode = 'beginner' | 'advanced';
 
 export interface KeyBindingsConfig {
   throttle: string[];
@@ -21,7 +27,6 @@ export interface KeyBindingsConfig {
 export interface PlayerSettings {
   speedUnit: SpeedUnit;
   defaultCamera: ExtendedCameraPreset;
-  steeringWheel: SteeringWheelStyle;
   motionPreset: MotionPreset;
   masterVolume: number;
   engineVolume: number;
@@ -32,8 +37,8 @@ export interface PlayerSettings {
   showControlHints: boolean;
   showTopHud: boolean;
   autoDebriefOnLap: boolean;
-  labMode: LabExperienceMode;
   keyBindings: KeyBindingsConfig;
+  controls: ControlSettings;
 }
 
 export interface ResumableSession {
@@ -54,6 +59,8 @@ export interface LocalLapRecord {
   rulesetVersion: string;
   buildId: string;
   buildName: string;
+  buildClass?: LeaderboardBuildClass;
+  inputSource?: InputSourceKind;
   chassisId: string;
   lapNumber: number;
   lapTimeMs: number;
@@ -83,10 +90,17 @@ export const DEFAULT_KEY_BINDINGS: KeyBindingsConfig = {
   camera: ['KeyC'],
 };
 
+function cloneControlSettings(src: ControlSettings = DEFAULT_CONTROL_SETTINGS): ControlSettings {
+  return {
+    ...src,
+    advanced: { ...src.advanced },
+    keyBindings: { ...src.keyBindings },
+  };
+}
+
 export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
-  speedUnit: 'mph',
-  defaultCamera: 'cockpit',
-  steeringWheel: 'road',
+  speedUnit: 'kph',
+  defaultCamera: 'chase',
   motionPreset: 'standard',
   masterVolume: 0.7,
   engineVolume: 0.85,
@@ -97,13 +111,13 @@ export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   showControlHints: true,
   showTopHud: true,
   autoDebriefOnLap: true,
-  labMode: 'beginner',
   keyBindings: { ...DEFAULT_KEY_BINDINGS },
+  controls: cloneControlSettings(DEFAULT_CONTROL_SETTINGS),
 };
 
-const SETTINGS_KEY = 'modulus_player_settings_v1';
-const SESSION_KEY = 'modulus_resumable_session_v1';
-const PBS_KEY = 'modulus_local_pbs_v1';
+const SETTINGS_KEY = 'modulus_player_settings_v2';
+const SESSION_KEY = 'modulus_resumable_session_v2';
+const PBS_KEY = 'modulus_local_pbs_v2';
 
 type Listener = (settings: PlayerSettings) => void;
 const listeners = new Set<Listener>();
@@ -117,19 +131,70 @@ function safeParseJson<T>(raw: string | null): T | null {
   }
 }
 
-function loadSettingsFromStorage(): PlayerSettings {
-  if (typeof window === 'undefined') return { ...DEFAULT_PLAYER_SETTINGS };
-  const parsed = safeParseJson<Partial<PlayerSettings>>(window.localStorage.getItem(SETTINGS_KEY));
-  if (!parsed) return { ...DEFAULT_PLAYER_SETTINGS };
+function mergeControlSettings(
+  base: ControlSettings,
+  patch?: Partial<ControlSettings>
+): ControlSettings {
+  if (!patch) return cloneControlSettings(base);
   return {
-    ...DEFAULT_PLAYER_SETTINGS,
-    ...parsed,
-    steeringWheel: parsed.steeringWheel && Object.hasOwn(STEERING_WHEELS, parsed.steeringWheel)
-      ? parsed.steeringWheel : DEFAULT_PLAYER_SETTINGS.steeringWheel,
+    ...base,
+    ...patch,
+    advanced: {
+      ...base.advanced,
+      ...(patch.advanced ?? {}),
+    },
     keyBindings: {
+      ...base.keyBindings,
+      ...(patch.keyBindings ?? {}),
+    },
+  };
+}
+
+function syncKeyBindingsFromControls(
+  base: KeyBindingsConfig,
+  kb: ControlKeyBindings
+): KeyBindingsConfig {
+  return {
+    ...base,
+    throttle: [kb.throttle, ...base.throttle.filter((c) => c !== kb.throttle)].slice(0, 2),
+    brake: [kb.brake, ...base.brake.filter((c) => c !== kb.brake)].slice(0, 2),
+    steerLeft: [kb.left, ...base.steerLeft.filter((c) => c !== kb.left)].slice(0, 2),
+    steerRight: [kb.right, ...base.steerRight.filter((c) => c !== kb.right)].slice(0, 2),
+    handbrake: [kb.handbrake],
+    gearUp: [kb.shiftUp, ...base.gearUp.filter((c) => c !== kb.shiftUp)].slice(0, 2),
+    gearDown: [kb.shiftDown, ...base.gearDown.filter((c) => c !== kb.shiftDown)].slice(0, 2),
+  };
+}
+
+function loadSettingsFromStorage(): PlayerSettings {
+  if (typeof window === 'undefined') {
+    return {
+      ...DEFAULT_PLAYER_SETTINGS,
+      keyBindings: { ...DEFAULT_KEY_BINDINGS },
+      controls: cloneControlSettings(DEFAULT_CONTROL_SETTINGS),
+    };
+  }
+  const parsed = safeParseJson<Partial<PlayerSettings>>(window.localStorage.getItem(SETTINGS_KEY));
+  if (!parsed) {
+    return {
+      ...DEFAULT_PLAYER_SETTINGS,
+      keyBindings: { ...DEFAULT_KEY_BINDINGS },
+      controls: cloneControlSettings(DEFAULT_CONTROL_SETTINGS),
+    };
+  }
+  const controls = mergeControlSettings(DEFAULT_CONTROL_SETTINGS, parsed.controls);
+  const keyBindings = syncKeyBindingsFromControls(
+    {
       ...DEFAULT_KEY_BINDINGS,
       ...(parsed.keyBindings ?? {}),
     },
+    controls.keyBindings
+  );
+  return {
+    ...DEFAULT_PLAYER_SETTINGS,
+    ...parsed,
+    keyBindings,
+    controls,
   };
 }
 
@@ -139,14 +204,30 @@ export function getPlayerSettings(): PlayerSettings {
   return cachedSettings;
 }
 
+export function getControlSettings(): ControlSettings {
+  return cachedSettings.controls;
+}
+
 export function updatePlayerSettings(patch: Partial<PlayerSettings>): PlayerSettings {
+  const nextControls = patch.controls
+    ? mergeControlSettings(cachedSettings.controls, patch.controls)
+    : cachedSettings.controls;
+
+  let nextKeyBindings = patch.keyBindings
+    ? { ...cachedSettings.keyBindings, ...patch.keyBindings }
+    : cachedSettings.keyBindings;
+
+  if (patch.controls?.keyBindings) {
+    nextKeyBindings = syncKeyBindingsFromControls(nextKeyBindings, nextControls.keyBindings);
+  }
+
   cachedSettings = {
     ...cachedSettings,
     ...patch,
-    keyBindings: patch.keyBindings
-      ? { ...cachedSettings.keyBindings, ...patch.keyBindings }
-      : cachedSettings.keyBindings,
+    keyBindings: nextKeyBindings,
+    controls: nextControls,
   };
+
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(cachedSettings));
@@ -165,6 +246,12 @@ export function updatePlayerSettings(patch: Partial<PlayerSettings>): PlayerSett
   return cachedSettings;
 }
 
+export function updateControlSettings(patch: Partial<ControlSettings>): PlayerSettings {
+  return updatePlayerSettings({
+    controls: mergeControlSettings(cachedSettings.controls, patch),
+  });
+}
+
 export function resetKeyBindingsToDefaults(): PlayerSettings {
   return updatePlayerSettings({
     keyBindings: {
@@ -178,6 +265,16 @@ export function resetKeyBindingsToDefaults(): PlayerSettings {
       reset: [...DEFAULT_KEY_BINDINGS.reset],
       camera: [...DEFAULT_KEY_BINDINGS.camera],
     },
+    controls: mergeControlSettings(cachedSettings.controls, {
+      keyBindings: { ...DEFAULT_CONTROL_SETTINGS.keyBindings },
+    }),
+  });
+}
+
+export function resetControlSettingsToDefaults(): PlayerSettings {
+  return updatePlayerSettings({
+    controls: cloneControlSettings(DEFAULT_CONTROL_SETTINGS),
+    keyBindings: { ...DEFAULT_KEY_BINDINGS },
   });
 }
 
@@ -206,7 +303,7 @@ export function clearResumableSession(): void {
   try {
     window.localStorage.removeItem(SESSION_KEY);
   } catch {
-    // Storage may be unavailable.
+    // ignore storage errors
   }
 }
 
@@ -236,9 +333,7 @@ export function getTrackPersonalBest(partitionKey: string): TrackPersonalBest {
   );
 }
 
-export function recordLocalLapAttempt(
-  record: LocalLapRecord
-): {
+export function recordLocalLapAttempt(record: LocalLapRecord): {
   pbBefore: TrackPersonalBest;
   pbAfter: TrackPersonalBest;
   isNewBestLap: boolean;
@@ -274,8 +369,7 @@ export function recordLocalLapAttempt(
 
   const sectorCount = Math.max(3, record.sectorTimesMs.length);
   const nextBestSectors: Array<number | null> = Array.from({ length: sectorCount }, (_, i) => {
-    const prev = existing.bestSectorTimesMs[i] ?? null;
-    return prev;
+    return existing.bestSectorTimesMs[i] ?? null;
   });
 
   const sectorDeltasMs: Array<number | null> = record.sectorTimesMs.map((ms, i) => {

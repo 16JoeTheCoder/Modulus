@@ -1,25 +1,15 @@
+import {
+  DEFAULT_CONTROL_SETTINGS,
+  type ControlSettings,
+} from '../../contracts/simulation';
 import type {
   IEngineContext,
   IInputState,
   IModulusPlugin,
   IVehicleRuntimeState,
 } from '../../core/types';
-import { computeSpeedSteerAuthority } from '../input-keyboard/inputShaper';
-
-type TouchZone = 'steer' | 'brake' | 'throttle' | 'handbrake';
-
-interface ActiveTouch {
-  id: number;
-  zone: TouchZone;
-  anchorNx: number;
-  anchorNy: number;
-  nx: number;
-  ny: number;
-}
-
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
-}
+import { clampUnit } from '../input/controlCurves';
+import { DeterministicInputShaper } from '../input-keyboard/inputShaper';
 
 function detectCoarsePointer(): boolean {
   if (typeof window === 'undefined') return false;
@@ -34,69 +24,88 @@ function detectCoarsePointer(): boolean {
 }
 
 /**
- * Mobile PWA Touch Input Controller (`priority: 31`)
- * - Auto-activates on `pointer: coarse` devices and supports manual toggle via `'modulus:touch-mode'`.
- * - Binds `{ passive: false }` touch listeners on the canvas in `'track'` mode to prevent
- *   iOS Safari edge-swipes and pinch-zooming.
+ * DOM `setPointerCapture`-driven Mobile Touch Input Controller (`priority: 31`).
+ *
+ * Phase 1 Overhaul (`06_SPEC` §2 & `07_SPEC` §4A):
+ * - ZERO viewport-% canvas touch listeners (eliminates BRK-in-GAS showstopper).
+ * - Driven exclusively by interactive DOM elements in `TouchControlsHud.tsx` using `setPointerCapture`.
+ * - Immediately zeroes all active axes on `pointercancel`, `window.blur`, `visibilitychange`,
+ *   `vehicle:reset`, `vehicle:cooked`, and `mode:changed`.
+ * - Routes steering & pedals through `DeterministicInputShaper` + upstream `ControlSettings` curves
+ *   so 120 Hz `GhostRecorder` replays achieve exact round-trip parity.
  */
 class InputTouchController {
   private ctx: IEngineContext | null = null;
-  private canvas: HTMLCanvasElement | null = null;
   private enabled = false;
-  private activeTouches = new Map<number, ActiveTouch>();
+  private controlSettings: ControlSettings = { ...DEFAULT_CONTROL_SETTINGS };
+  private shaper = new DeterministicInputShaper();
 
   private targetSteer = 0;
   private targetThrottle = 0;
   private targetBrake = 0;
   private targetHandbrake = 0;
+  private prevBrakeActive = false;
+  private hasAnyActiveContact = false;
 
-  private smoothSteer = 0;
-  private smoothThrottle = 0;
-  private smoothBrake = 0;
-  private smoothHandbrake = 0;
-
-  private boundTouchStart: (e: TouchEvent) => void;
-  private boundTouchMove: (e: TouchEvent) => void;
-  private boundTouchEnd: (e: TouchEvent) => void;
+  private unsubs: Array<() => void> = [];
   private boundManualToggle: (e: Event) => void;
+  private boundBlur: () => void;
+  private boundVisibility: () => void;
 
   constructor() {
-    this.boundTouchStart = (e) => this.onTouchStart(e);
-    this.boundTouchMove = (e) => this.onTouchMove(e);
-    this.boundTouchEnd = (e) => this.onTouchEnd(e);
     this.boundManualToggle = (e) => this.onManualToggle(e);
+    this.boundBlur = () => this.clearAllAxes();
+    this.boundVisibility = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        this.clearAllAxes();
+      }
+    };
   }
 
   public init(ctx: IEngineContext): void {
     this.ctx = ctx;
     this.enabled = detectCoarsePointer();
-    this.canvas = ctx.canvas;
-
-    if (this.canvas) {
-      this.canvas.addEventListener('touchstart', this.boundTouchStart, { passive: false });
-      this.canvas.addEventListener('touchmove', this.boundTouchMove, { passive: false });
-      this.canvas.addEventListener('touchend', this.boundTouchEnd, { passive: false });
-      this.canvas.addEventListener('touchcancel', this.boundTouchEnd, { passive: false });
+    if (typeof ctx.getControlSettings === 'function') {
+      this.controlSettings = ctx.getControlSettings();
     }
+
+    this.unsubs = [
+      ctx.events.on('controls:changed', ({ settings }) => {
+        this.controlSettings = settings;
+      }),
+      ctx.events.on('vehicle:reset', () => {
+        this.clearAllAxes();
+      }),
+      ctx.events.on('vehicle:cooked', () => {
+        this.clearAllAxes();
+      }),
+      ctx.events.on('mode:changed', ({ mode }) => {
+        if (mode !== 'track') {
+          this.clearAllAxes();
+        }
+      }),
+    ];
 
     if (typeof window !== 'undefined') {
       window.addEventListener('modulus:touch-mode', this.boundManualToggle);
+      window.addEventListener('blur', this.boundBlur);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.boundVisibility);
     }
   }
 
   public dispose(): void {
-    if (this.canvas) {
-      this.canvas.removeEventListener('touchstart', this.boundTouchStart);
-      this.canvas.removeEventListener('touchmove', this.boundTouchMove);
-      this.canvas.removeEventListener('touchend', this.boundTouchEnd);
-      this.canvas.removeEventListener('touchcancel', this.boundTouchEnd);
-    }
+    this.unsubs.forEach((fn) => fn());
+    this.unsubs = [];
     if (typeof window !== 'undefined') {
       window.removeEventListener('modulus:touch-mode', this.boundManualToggle);
+      window.removeEventListener('blur', this.boundBlur);
     }
-    this.activeTouches.clear();
-    this.resetOutputs();
-    this.canvas = null;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.boundVisibility);
+    }
+    this.clearAllAxes();
     this.ctx = null;
   }
 
@@ -105,229 +114,135 @@ class InputTouchController {
     if (typeof custom.detail?.enabled === 'boolean') {
       this.enabled = custom.detail.enabled;
       if (!this.enabled) {
-        this.activeTouches.clear();
-        this.resetOutputs();
+        this.clearAllAxes();
       }
     }
   }
 
-  private resetOutputs(): void {
+  public setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    if (!enabled) this.clearAllAxes();
+  }
+
+  public setSteer(steer: number): void {
+    this.enabled = true;
+    this.targetSteer = clampUnit(steer, -1, 1);
+    this.recomputeContactFlag();
+  }
+
+  public setThrottle(throttle: number): void {
+    this.enabled = true;
+    this.targetThrottle = clampUnit(throttle, 0, 1);
+    this.recomputeContactFlag();
+  }
+
+  public setBrake(brake: number): void {
+    this.enabled = true;
+    const next = clampUnit(brake, 0, 1);
+    if (next > 0.15 && !this.prevBrakeActive) {
+      this.ctx?.setHardwareInput('touch', { brakeFreshPress: true, inputSource: 'touch' });
+    }
+    this.prevBrakeActive = next > 0.15;
+    this.targetBrake = next;
+    this.recomputeContactFlag();
+  }
+
+  public setHandbrake(handbrake: number): void {
+    this.enabled = true;
+    this.targetHandbrake = clampUnit(handbrake, 0, 1);
+    this.recomputeContactFlag();
+  }
+
+  public triggerShift(direction: 'up' | 'down'): void {
+    if (!this.ctx) return;
+    this.ctx.setHardwareInput('touch', {
+      gearUp: direction === 'up',
+      gearDown: direction === 'down',
+      inputSource: 'touch',
+    });
+  }
+
+  public clearAllAxes(): void {
     this.targetSteer = 0;
     this.targetThrottle = 0;
     this.targetBrake = 0;
     this.targetHandbrake = 0;
-    this.smoothSteer = 0;
-    this.smoothThrottle = 0;
-    this.smoothBrake = 0;
-    this.smoothHandbrake = 0;
+    this.prevBrakeActive = false;
+    this.hasAnyActiveContact = false;
+    this.shaper.reset();
     this.ctx?.setHardwareInput('touch', {
       steer: 0,
       throttle: 0,
       brake: 0,
       handbrake: 0,
       clutch: 0,
+      brakeFreshPress: false,
     });
   }
 
-  private isTrackTouchActive(): boolean {
-    return Boolean(this.ctx && this.canvas && this.enabled && this.ctx.getVisualMode() === 'track');
-  }
-
-  private getNormalizedCoords(touch: Touch): { nx: number; ny: number } {
-    const rect = this.canvas!.getBoundingClientRect();
-    const width = Math.max(1, rect.width);
-    const height = Math.max(1, rect.height);
-    const nx = clamp((touch.clientX - rect.left) / width, 0, 1);
-    const ny = clamp((touch.clientY - rect.top) / height, 0, 1);
-    return { nx, ny };
-  }
-
-  private classifyZone(nx: number, ny: number): TouchZone | null {
-    // Ignore top safe-area HUD bar
-    if (ny < 0.36) return null;
-
-    // Left lower zone: proportional virtual steering slider/wheel
-    if (nx <= 0.46) {
-      return 'steer';
-    }
-
-    // Right lower zones: Handbrake (upper), Brake (inner lower), Throttle (outer lower)
-    if (nx >= 0.56) {
-      if (ny < 0.56) {
-        return 'handbrake';
-      }
-      if (nx < 0.78) {
-        return 'brake';
-      }
-      return 'throttle';
-    }
-
-    return null;
-  }
-
-  private onTouchStart(e: TouchEvent): void {
-    if (!this.isTrackTouchActive()) return;
-
-    let handled = false;
-    for (let i = 0; i < e.changedTouches.length; i++) {
-      const t = e.changedTouches[i];
-      const { nx, ny } = this.getNormalizedCoords(t);
-      const zone = this.classifyZone(nx, ny);
-      if (zone) {
-        this.activeTouches.set(t.identifier, {
-          id: t.identifier,
-          zone,
-          anchorNx: nx,
-          anchorNy: ny,
-          nx,
-          ny,
-        });
-        handled = true;
-      }
-    }
-
-    // Prevent pinch-zoom and iOS Safari edge-swipe gestures on active controls
-    if (handled || e.touches.length > 1) {
-      e.preventDefault();
-    }
-    this.recomputeTargets();
-  }
-
-  private onTouchMove(e: TouchEvent): void {
-    if (!this.isTrackTouchActive()) return;
-
-    let handled = false;
-    for (let i = 0; i < e.changedTouches.length; i++) {
-      const t = e.changedTouches[i];
-      const tracked = this.activeTouches.get(t.identifier);
-      if (tracked) {
-        const { nx, ny } = this.getNormalizedCoords(t);
-        tracked.nx = nx;
-        tracked.ny = ny;
-        handled = true;
-      }
-    }
-
-    if (handled || e.touches.length > 1) {
-      e.preventDefault();
-    }
-    this.recomputeTargets();
-  }
-
-  private onTouchEnd(e: TouchEvent): void {
-    if (!this.isTrackTouchActive()) return;
-
-    let handled = false;
-    for (let i = 0; i < e.changedTouches.length; i++) {
-      const t = e.changedTouches[i];
-      if (this.activeTouches.delete(t.identifier)) {
-        handled = true;
-      }
-    }
-
-    if (handled) {
-      e.preventDefault();
-    }
-    this.recomputeTargets();
-  }
-
-  private recomputeTargets(): void {
-    let steer = 0;
-    let throttle = 0;
-    let brake = 0;
-    let handbrake = 0;
-
-    for (const touch of this.activeTouches.values()) {
-      if (touch.zone === 'steer') {
-        // Dragging left (-delta) steers left (+1); dragging right (+delta) steers right (-1)
-        const deltaX = touch.nx - touch.anchorNx;
-        const deadzone = 0.015;
-        const fullLockSpan = 0.14;
-        if (Math.abs(deltaX) > deadzone) {
-          const mag = clamp((Math.abs(deltaX) - deadzone) / (fullLockSpan - deadzone), 0, 1);
-          // Slight nonlinear curve for fine center precision
-          const shaped = Math.pow(mag, 1.15);
-          steer = deltaX < 0 ? shaped : -shaped;
-        }
-      } else if (touch.zone === 'throttle') {
-        // Base 0.78 on touch, sliding upward smoothly reaches 1.00
-        const slideUp = clamp((touch.anchorNy - touch.ny) / 0.14, 0, 1);
-        throttle = Math.max(throttle, clamp(0.82 + slideUp * 0.18, 0, 1));
-      } else if (touch.zone === 'brake') {
-        const slideUp = clamp((touch.anchorNy - touch.ny) / 0.14, 0, 1);
-        brake = Math.max(brake, clamp(0.82 + slideUp * 0.18, 0, 1));
-      } else if (touch.zone === 'handbrake') {
-        handbrake = 1;
-      }
-    }
-
-    this.targetSteer = steer;
-    this.targetThrottle = throttle;
-    this.targetBrake = brake;
-    this.targetHandbrake = handbrake;
+  private recomputeContactFlag(): void {
+    this.hasAnyActiveContact =
+      Math.abs(this.targetSteer) > 0.001 ||
+      this.targetThrottle > 0.001 ||
+      this.targetBrake > 0.001 ||
+      this.targetHandbrake > 0.001;
   }
 
   public step(dt: number, state: IVehicleRuntimeState, input: IInputState): void {
     if (!this.ctx) return;
 
-    if (!this.enabled || this.ctx.getVisualMode() !== 'track') {
-      if (this.activeTouches.size > 0) {
-        this.activeTouches.clear();
-        this.resetOutputs();
+    if (!this.enabled || this.ctx.getVisualMode() !== 'track' || state.isCooked) {
+      if (this.hasAnyActiveContact) {
+        this.clearAllAxes();
       }
       return;
     }
 
     if (state.aiEnabled) return;
 
-    // Only write when touch has active contacts or is decaying back to zero
-    const hasActive =
-      this.activeTouches.size > 0 ||
-      Math.abs(this.smoothSteer) > 0.002 ||
-      this.smoothThrottle > 0.002 ||
-      this.smoothBrake > 0.002 ||
-      this.smoothHandbrake > 0.002;
+    // Only assert touch ownership when touch has active contacts or is decaying cleanly to zero
+    const currentlyActive =
+      this.hasAnyActiveContact ||
+      (input.inputSource === 'touch' &&
+        (Math.abs(input.steer) > 0.002 ||
+          input.throttle > 0.002 ||
+          input.brake > 0.002 ||
+          input.handbrake > 0.002));
 
-    if (!hasActive) return;
+    if (!currentlyActive) return;
 
-    const speedTaper = computeSpeedSteerAuthority(state.speedMs);
-    const steerGoal = this.targetSteer * speedTaper;
-    const alphaSteer = clamp(dt * 16, 0, 1);
-    const alphaPedal = clamp(dt * 18, 0, 1);
-
-    const prevBrake = this.smoothBrake;
-    this.smoothSteer += (steerGoal - this.smoothSteer) * alphaSteer;
-    this.smoothThrottle += (this.targetThrottle - this.smoothThrottle) * alphaPedal;
-    this.smoothBrake += (this.targetBrake - this.smoothBrake) * alphaPedal;
-    this.smoothHandbrake += (this.targetHandbrake - this.smoothHandbrake) * alphaPedal;
-
-    if (Math.abs(this.smoothSteer) < 0.002 && this.targetSteer === 0) this.smoothSteer = 0;
-    if (this.smoothThrottle < 0.002 && this.targetThrottle === 0) this.smoothThrottle = 0;
-    if (this.smoothBrake < 0.002 && this.targetBrake === 0) this.smoothBrake = 0;
-    if (this.smoothHandbrake < 0.002 && this.targetHandbrake === 0) this.smoothHandbrake = 0;
-
-    const steerOut = clamp(this.smoothSteer, -1, 1);
-    const throttleOut = clamp(this.smoothThrottle, 0, 1);
-    const brakeOut = clamp(this.smoothBrake, 0, 1);
-    const handbrakeOut = clamp(this.smoothHandbrake, 0, 1);
-    const freshBrake = prevBrake < 0.08 && this.targetBrake > 0.2;
+    const tuning = this.ctx.getBalanceConfig().physics_bias;
+    const shaped = this.shaper.step(
+      dt,
+      {
+        throttle: this.targetThrottle,
+        brake: this.targetBrake,
+        steer: this.targetSteer,
+        handbrake: this.targetHandbrake,
+      },
+      state,
+      state.assistPreset,
+      tuning.steering_response,
+      tuning.drift_forgiveness,
+      this.controlSettings,
+      'touch'
+    );
 
     state.rawSteerInput = this.targetSteer;
-    state.commandedSteer = steerOut;
+    state.commandedSteer = shaped.steer;
 
-    input.steer = steerOut;
-    input.throttle = throttleOut;
-    input.brake = brakeOut;
-    input.handbrake = handbrakeOut;
+    input.steer = shaped.steer;
+    input.throttle = shaped.throttle;
+    input.brake = shaped.brake;
+    input.handbrake = shaped.handbrake;
     input.clutch = 0;
-    if (freshBrake) input.brakeFreshPress = true;
     input.inputSource = 'touch';
 
     this.ctx.setHardwareInput('touch', {
-      steer: steerOut,
-      throttle: throttleOut,
-      brake: brakeOut,
-      handbrake: handbrakeOut,
+      steer: shaped.steer,
+      throttle: shaped.throttle,
+      brake: shaped.brake,
+      handbrake: shaped.handbrake,
       clutch: 0,
       inputSource: 'touch',
     });
@@ -336,9 +251,37 @@ class InputTouchController {
 
 const touchController = new InputTouchController();
 
+export function setTouchSteerAxis(steer: number): void {
+  touchController.setSteer(steer);
+}
+
+export function setTouchThrottleAxis(throttle: number): void {
+  touchController.setThrottle(throttle);
+}
+
+export function setTouchBrakeAxis(brake: number): void {
+  touchController.setBrake(brake);
+}
+
+export function setTouchHandbrakeAxis(handbrake: number): void {
+  touchController.setHandbrake(handbrake);
+}
+
+export function triggerTouchShift(direction: 'up' | 'down'): void {
+  touchController.triggerShift(direction);
+}
+
+export function clearAllTouchAxes(): void {
+  touchController.clearAllAxes();
+}
+
+export function setTouchControlsEnabled(enabled: boolean): void {
+  touchController.setEnabled(enabled);
+}
+
 export const inputTouchPlugin: IModulusPlugin = {
   id: 'input-touch',
-  version: '1.0.0',
+  version: '2.0.0',
   priority: 31,
   init(ctx) {
     touchController.init(ctx);

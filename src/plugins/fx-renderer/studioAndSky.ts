@@ -21,7 +21,19 @@ const SKY_DOME_BASE_RADIUS = 1000;
  * Short courses (~400-700 m span) keep tight fog/far planes; endurance routes (2-4 km span)
  * automatically expand sight lines to 4,500+ m far / 4,000+ m sky / 2,200+ m fog without hurting short-course FPS.
  */
-export function computeTrackSightProfile(track: ITrackSplineSchema): {
+export function isMobileViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.innerHeight <= 520 ||
+    window.innerWidth <= 920 ||
+    (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches)
+  );
+}
+
+export function computeTrackSightProfile(
+  track: ITrackSplineSchema,
+  mobileOverride?: boolean
+): {
   spanM: number;
   cameraFarM: number;
   skyRadiusM: number;
@@ -43,6 +55,20 @@ export function computeTrackSightProfile(track: ITrackSplineSchema): {
       ? Math.hypot(maxX - minX, maxZ - minZ)
       : 600;
 
+  const mobile = mobileOverride ?? isMobileViewport();
+
+  if (mobile) {
+    // Mobile landscape strict far-plane cap: cameraFar <= 1800m (`06_SPEC` §1)
+    const cameraFarM = 1800;
+    return {
+      spanM,
+      cameraFarM,
+      skyRadiusM: 1550,
+      fogNearM: 140,
+      fogFarM: 1100,
+    };
+  }
+
   if (spanM <= 1500) {
     // Short courses: preserve exact warm haze (155..860 m) and tight far plane for zero FPS hit
     return {
@@ -54,7 +80,7 @@ export function computeTrackSightProfile(track: ITrackSplineSchema): {
     };
   }
 
-  // Long rally / endurance routes (e.g. Tanjung Coast, Telaga Ridge, Basalt Highlands ~3.8 km bbox)
+  // Long rally / endurance routes
   const cameraFarM = Math.max(4800, Math.ceil(spanM * 1.45));
   const skyRadiusM = Math.max(4200, Math.min(cameraFarM * 0.88, Math.ceil(spanM * 1.2)));
   const fogFarM = Math.max(2400, Math.min(3400, Math.ceil(spanM * 0.72)));

@@ -1,0 +1,274 @@
+{
+  "id": "eifel_green_hell_sprint",
+  "trackVersion": "v2.0.0",
+  "name": "Eifel Green Hell Sprint",
+  "country": "Germany",
+  "description": "Relentless 5.4 km Nordschleife sprint featuring 180 m of forest elevation change, blind crests, high-speed compressions, the banked Karussell hairpin, and 9 frustum-culled terrain chunks.",
+  "difficultyStars": 5,
+  "difficulty": "Pro",
+  "kerbWidthM": 0.5,
+  "runoffWidthM": 3,
+  "barrierProfile": "welded_armco",
+  "chunkCount": 9,
+  "propCadenceM": 25,
+  "courseTags": [
+    "race",
+    "endurance"
+  ],
+  "suggestedLaps": 2,
+  "ambientTempC": 19,
+  "trackTempC": 28,
+  "defaultWidthM": 8.5,
+  "skyZenithHex": "#1E3A5F",
+  "skyHorizonHex": "#CBD5E1",
+  "sunColorHex": "#FEF9C3",
+  "groundColorHex": "#2A4D2E",
+  "treeDensity": 0.9,
+  "rockDensity": 0.4,
+  "closed": true,
+  "sectorFractions": [
+    0.34,
+    0.68
+  ],
+  "sectors": [
+    {
+      "index": 0,
+      "name": "S1 · Hatzenbach & Flugplatz",
+      "startT": 0,
+      "endT": 0.34,
+      "surface": "tarmac"
+    },
+    {
+      "index": 1,
+      "name": "S2 · Adenauer Dip & Karussell",
+      "startT": 0.34,
+      "endT": 0.68,
+      "surface": "tarmac"
+    },
+    {
+      "index": 2,
+      "name": "S3 · Pflanzgarten & Döttinger",
+      "startT": 0.68,
+      "endT": 1,
+      "surface": "tarmac"
+    }
+  ],
+  "passingZones": [
+    {
+      "id": "dottinger_straight",
+      "name": "Döttinger Sprint Straight",
+      "startT": 0.95,
+      "endT": 0.07
+    },
+    {
+      "id": "kesselchen_climb",
+      "name": "Kesselchen Forest Climb",
+      "startT": 0.45,
+      "endT": 0.51
+    }
+  ],
+  "controlPoints": [
+    {
+      "x": 0,
+      "y": 62.63,
+      "z": 0,
+      "bankDeg": 0
+    },
+    {
+      "x": 0,
+      "y": 63.05,
+      "z": 276.08,
+      "bankDeg": 0
+    },
+    {
+      "x": 0,
+      "y": 80.53,
+      "z": 529.15,
+      "bankDeg": 0
+    },
+    {
+      "x": 80.52,
+      "y": 96.74,
+      "z": 690.2,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 218.56,
+      "y": 108.69,
+      "z": 730.46,
+      "bankDeg": -3,
+      "kerbLeft": true
+    },
+    {
+      "x": 356.6,
+      "y": 118.01,
+      "z": 805.23,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 517.65,
+      "y": 103.7,
+      "z": 776.47,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": 690.2,
+      "y": 77.92,
+      "z": 667.19,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 839.74,
+      "y": 48.62,
+      "z": 529.15,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": 949.02,
+      "y": 20.31,
+      "z": 350.85,
+      "bankDeg": -2,
+      "kerbLeft": true
+    },
+    {
+      "x": 1029.54,
+      "y": 0.12,
+      "z": 166.8,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 1000.78,
+      "y": 12.78,
+      "z": -40.26,
+      "bankDeg": 4,
+      "kerbRight": true
+    },
+    {
+      "x": 862.75,
+      "y": 34.82,
+      "z": -178.3,
+      "bankDeg": -3,
+      "kerbLeft": true
+    },
+    {
+      "x": 822.48,
+      "y": 60.01,
+      "z": -362.35,
+      "bankDeg": 2
+    },
+    {
+      "x": 891.5,
+      "y": 90.8,
+      "z": -563.66,
+      "bankDeg": 0
+    },
+    {
+      "x": 943.27,
+      "y": 121.64,
+      "z": -770.72,
+      "bankDeg": 0
+    },
+    {
+      "x": 891.5,
+      "y": 145.7,
+      "z": -943.27,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 764.97,
+      "y": 163.81,
+      "z": -1035.29,
+      "bankDeg": 8,
+      "kerbRight": true
+    },
+    {
+      "x": 626.93,
+      "y": 176.86,
+      "z": -1018.04,
+      "bankDeg": 15,
+      "kerbRight": true
+    },
+    {
+      "x": 546.41,
+      "y": 179.62,
+      "z": -903.01,
+      "bankDeg": 15,
+      "kerbRight": true
+    },
+    {
+      "x": 569.41,
+      "y": 170.59,
+      "z": -764.97,
+      "bankDeg": 8,
+      "kerbRight": true
+    },
+    {
+      "x": 488.89,
+      "y": 157.61,
+      "z": -626.93,
+      "bankDeg": -3,
+      "kerbLeft": true
+    },
+    {
+      "x": 356.6,
+      "y": 144.89,
+      "z": -661.44,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 241.57,
+      "y": 129.02,
+      "z": -770.72,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 86.27,
+      "y": 112.89,
+      "z": -799.48,
+      "bankDeg": -2,
+      "kerbLeft": true
+    },
+    {
+      "x": -63.27,
+      "y": 95.32,
+      "z": -701.7,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": -155.29,
+      "y": 79.52,
+      "z": -546.41,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": -138.04,
+      "y": 67.72,
+      "z": -379.61,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": -51.76,
+      "y": 62.63,
+      "z": -241.57,
+      "bankDeg": 1
+    },
+    {
+      "x": 0,
+      "y": 62.63,
+      "z": -120.78,
+      "bankDeg": 0
+    }
+  ]
+}

@@ -4,44 +4,44 @@
     "module": "drivetrain",
     "subCategory": "gearbox",
     "name": "5-Speed Synchromesh H-Pattern",
-    "description": "Light, mechanical, and inexpensive with 220 ms manual shift cadence.",
+    "description": "Light, mechanical, and classic with 180 ms H-pattern manual shift cadence.",
     "price": 0,
     "starterUnlocked": true,
     "specKey": "5-Spd H",
-    "modifiers": { "massKg": 44, "shiftTimeMs": 220 }
+    "modifiers": { "massKg": 44, "shiftTimeMs": 180 }
   },
   {
     "id": "drv_gbx_6h",
     "module": "drivetrain",
     "subCategory": "gearbox",
     "name": "6-Speed Close-Ratio H-Pattern",
-    "description": "Tighter ratio steps to keep high-cam engines on the boil (175 ms shifts).",
-    "price": 3800,
+    "description": "Tighter ratio steps to keep high-cam engines on the boil (180 ms H-pattern shifts).",
+    "price": 0,
     "starterUnlocked": true,
     "specKey": "6-Spd H",
-    "modifiers": { "massKg": 50, "shiftTimeMs": 175 }
+    "modifiers": { "massKg": 50, "shiftTimeMs": 180 }
   },
   {
     "id": "drv_gbx_6seq",
     "module": "drivetrain",
     "subCategory": "gearbox",
     "name": "6-Speed Straight-Cut Dog-Box Sequential",
-    "description": "70 ms flat-shift ignition cut keeps turbo boost spooled between gears.",
-    "price": 11200,
-    "starterUnlocked": false,
+    "description": "95 ms flat-shift ignition cut keeps turbo boost spooled between gears.",
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "6-Spd Sequential",
-    "modifiers": { "massKg": 54, "shiftTimeMs": 70 }
+    "modifiers": { "massKg": 54, "shiftTimeMs": 95 }
   },
   {
     "id": "drv_gbx_7dct",
     "module": "drivetrain",
     "subCategory": "gearbox",
     "name": "7-Speed Motorsport Dual-Clutch",
-    "description": "Seamless 25 ms pre-selected shifts at the penalty of +24 kg gearbox mass.",
-    "price": 16800,
-    "starterUnlocked": false,
+    "description": "Seamless 35 ms pre-selected shifts at the penalty of +18 kg gearbox mass.",
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "7-Spd Dual-Clutch",
-    "modifiers": { "massKg": 68, "shiftTimeMs": 25 }
+    "modifiers": { "massKg": 68, "shiftTimeMs": 35 }
   },
   {
     "id": "drv_diff_open",
@@ -60,7 +60,7 @@
     "subCategory": "differential",
     "name": "Helical Torsen Torque-Biasing LSD",
     "description": "Smooth progressive mechanical torque vectoring without harsh lockup.",
-    "price": 3200,
+    "price": 0,
     "starterUnlocked": true,
     "specKey": "Torsen",
     "modifiers": { "massKg": 21 }
@@ -71,8 +71,8 @@
     "subCategory": "differential",
     "name": "Clutch-Pack 1.5-Way Motorsport LSD",
     "description": "Aggressive exit traction with mild braking lock for crisp corner entry.",
-    "price": 5600,
-    "starterUnlocked": false,
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "1.5-Way LSD",
     "modifiers": { "massKg": 22 }
   },
@@ -81,9 +81,9 @@
     "module": "drivetrain",
     "subCategory": "differential",
     "name": "Clutch-Pack 2-Way Pro LSD",
-    "description": "Symmetric accel/decel lockup—rock-solid high-speed braking and drift control.",
-    "price": 6200,
-    "starterUnlocked": false,
+    "description": "Symmetric accel/decel lockup—rock-solid high-speed braking and exit control.",
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "2-Way LSD",
     "modifiers": { "massKg": 23 }
   }

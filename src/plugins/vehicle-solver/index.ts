@@ -1,7 +1,12 @@
 import {
+  MAX_RACK_SPEED_RAD_S,
+  type InputSourceKind,
+} from '../../contracts/simulation';
+import {
   combineFrictionCircle,
   computeLoadSensitiveMu,
   evaluatePacejka,
+  getRearLateralPacejkaCE,
 } from '../../core/math/pacejka';
 import {
   DEFAULT_BALANCE_CONFIG,
@@ -14,11 +19,12 @@ import {
   type SurfaceType,
   type Vec3,
 } from '../../core/types';
+import { syncDamageBandAndCookedState } from '../physics-rapier/damageModel';
 
 const DEG_TO_RAD = Math.PI / 180;
 const WHEEL_SPIN_SUBSTEPS = 8;
 
-const SURFACE_GRIP: Record<SurfaceType, number> = {
+export const SURFACE_GRIP: Record<SurfaceType, number> = {
   tarmac: 1.0,
   kerb: 0.88,
   grass: 0.50,
@@ -30,7 +36,7 @@ const SURFACE_GRIP: Record<SurfaceType, number> = {
  * Loose surfaces (gravel/dirt/grass) have broader, lazier Pacejka slip curves so peak grip
  * sits around 12-16 deg slip angle instead of snapping like cold tarmac.
  */
-const SURFACE_PACEJKA_B_MULT: Record<SurfaceType, number> = {
+export const SURFACE_PACEJKA_B_MULT: Record<SurfaceType, number> = {
   tarmac: 1.0,
   kerb: 0.92,
   grass: 0.48,
@@ -38,7 +44,7 @@ const SURFACE_PACEJKA_B_MULT: Record<SurfaceType, number> = {
   dirt: 0.52,
 };
 
-const SURFACE_ROLLING_RESISTANCE: Record<SurfaceType, number> = {
+export const SURFACE_ROLLING_RESISTANCE: Record<SurfaceType, number> = {
   tarmac: 0.014,
   kerb: 0.022,
   grass: 0.068,
@@ -48,6 +54,44 @@ const SURFACE_ROLLING_RESISTANCE: Record<SurfaceType, number> = {
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
+}
+
+/**
+ * Shared rolling resistance force (N) including aero downforce & cold tire pressure (03_SPEC §1):
+ * `0.014 * (m * g + F_down) * pressureRrFactor` on tarmac.
+ */
+export function computeRollingResistanceForceN(
+  totalNormalLoadN: number,
+  surface: SurfaceType,
+  coldPressurePsi: number
+): number {
+  const pressureRrFactor = clamp(1 + (28.5 - coldPressurePsi) * 0.015, 0.82, 1.22);
+  const crr = (SURFACE_ROLLING_RESISTANCE[surface] ?? 0.014) * pressureRrFactor;
+  return Math.max(0, crr * totalNormalLoadN);
+}
+
+/**
+ * Universal Steering-Rack Speed Cap (07_SPEC §2):
+ * Rate-limits physical rack travel to `MAX_RACK_SPEED_RAD_S = 4.5 rad/s` before Ackermann
+ * across Keyboard, Mouse, Touch, Gamepad, Replay, and AI.
+ */
+export function stepSteeringRackAngle(
+  currentRackAngleRad: number,
+  targetCenterSteerRad: number,
+  maxSteerAngleRad: number,
+  dt: number
+): number {
+  const clampedTarget = clamp(targetCenterSteerRad, -maxSteerAngleRad, maxSteerAngleRad);
+  const maxDelta = MAX_RACK_SPEED_RAD_S * Math.max(0, dt);
+  const next = currentRackAngleRad + clamp(clampedTarget - currentRackAngleRad, -maxDelta, maxDelta);
+  return clamp(next, -maxSteerAngleRad, maxSteerAngleRad);
+}
+
+/**
+ * Keyboard counter-steer assist is hard-disabled whenever `inputSource === 'mouse'` (07_SPEC §2).
+ */
+export function isCounterSteerAssistAllowed(inputSource: InputSourceKind): boolean {
+  return inputSource !== 'mouse';
 }
 
 function dot(a: Vec3, b: Vec3): number {
@@ -83,17 +127,28 @@ function localToWorld(state: IVehicleRuntimeState, local: Vec3): Vec3 {
 
 export class VehicleSolverPlugin implements IModulusPlugin {
   public readonly id = 'vehicle-solver';
-  public readonly version = '2.0.0';
+  public readonly version = '2.1.0';
   public readonly priority = 60;
 
   private ctx: IEngineContext | null = null;
   private vehicle: ICompiledVehicle | null = null;
   private balanceConfig: IGlobalBalanceConfig = DEFAULT_BALANCE_CONFIG;
+  private unsubscribeReset: (() => void) | null = null;
 
   public init(ctx: IEngineContext): void {
     this.ctx = ctx;
     this.vehicle = ctx.getCompiledVehicle();
     this.balanceConfig = ctx.getBalanceConfig();
+    this.unsubscribeReset = ctx.events.on('vehicle:reset', () => {
+      const st = this.ctx?.getRuntimeState();
+      if (st) {
+        // 07_SPEC §2: Zero physical rack angle on vehicle:reset
+        st.rackAngleRad = 0;
+        st.frontWheelAngleRad = 0;
+        st.commandedSteer = 0;
+        st.rawSteerInput = 0;
+      }
+    });
   }
 
   public onBalanceConfigUpdated(config: IGlobalBalanceConfig): void {
@@ -107,6 +162,9 @@ export class VehicleSolverPlugin implements IModulusPlugin {
   public onPhysicsStep(dt: number, state: IVehicleRuntimeState, input: IInputState): void {
     const vehicle = this.vehicle ?? this.ctx?.getCompiledVehicle();
     if (!vehicle) return;
+
+    // Ensure gapless damage band is up to date before applying steering pull & tire grip modifiers
+    syncDamageBandAndCookedState(state, vehicle, this.ctx?.events);
 
     const { build } = vehicle;
     const sus = build.suspension;
@@ -132,19 +190,39 @@ export class VehicleSolverPlugin implements IModulusPlugin {
       Math.max(80, currentMassKg * rearWeightFrac * 0.5 - vehicle.unsprungMassPerCornerKg[3]),
     ];
 
-    // 1. Ackermann Front Steering + Static Toe Alignment + Asymmetric Front Damage Pull
-    const dmgFL = clamp(state.damageZones[0] ?? 0, 0, 1);
-    const dmgFR = clamp(state.damageZones[1] ?? 0, 0, 1);
-    const steerPullRad = (dmgFL - dmgFR) * 2.8 * DEG_TO_RAD;
+    // 1. Universal 4.5 rad/s Steering Rack Cap + Phase 1 Damage Pull + Ackermann Front Steering
+    const leftSideDmg = Math.max(state.damageZones[0] ?? 0, state.damageZones[6] ?? 0);
+    const rightSideDmg = Math.max(state.damageZones[1] ?? 0, state.damageZones[7] ?? 0);
+    const pullSign = rightSideDmg > leftSideDmg + 0.01 ? -1 : 1;
 
-    const steerInput = clamp(input.steer, -1, 1);
+    let steerPullRad = 0;
+    if (state.damageSeverity === 'hurt') {
+      // 03_SPEC §3: Hurt band [0.20, 0.55) -> ±1.5 deg steering pull
+      steerPullRad = pullSign * 1.5 * DEG_TO_RAD;
+    } else if (state.damageSeverity === 'limping' || state.damageSeverity === 'cooked') {
+      // 03_SPEC §3: Limping band [0.55, 0.95) -> ±3.5 deg steering pull
+      steerPullRad = pullSign * 3.5 * DEG_TO_RAD;
+    }
+
+    // Hard-disable any keyboard counter-steer assist when inputSource === 'mouse' (07_SPEC §2)
+    let steerInput = clamp(input.steer, -1, 1);
+    if (!isCounterSteerAssistAllowed(input.inputSource)) {
+      steerInput = clamp(input.steer, -1, 1);
+    }
     state.commandedSteer = steerInput;
+
     const maxSteerAngleRad = vehicle.steeringLockDeg * DEG_TO_RAD;
-    const centerSteerRad = clamp(
+    const targetCenterSteerRad = clamp(
       steerInput * maxSteerAngleRad + steerPullRad,
       -maxSteerAngleRad,
       maxSteerAngleRad
     );
+
+    // Universal 4.5 rad/s steering rack speed cap BEFORE Ackermann (07_SPEC §2)
+    const currentRack = Number.isFinite(state.rackAngleRad) ? state.rackAngleRad : 0;
+    state.rackAngleRad = stepSteeringRackAngle(currentRack, targetCenterSteerRad, maxSteerAngleRad, dt);
+    const centerSteerRad = state.rackAngleRad;
+
     let ackFL = 0;
     let ackFR = 0;
 
@@ -220,12 +298,14 @@ export class VehicleSolverPlugin implements IModulusPlugin {
 
     const pressureRrFactor = clamp(1 + (28.5 - build.wheelsAndTires.coldPressurePsi) * 0.015, 0.82, 1.22);
 
-    // Braking pedal mapping:
-    // While in Reverse (`gear === -1 && reverseState === 'reverse'`), W (`input.throttle`) applies service brake
-    // and S (`input.brake`) drives reverse throttle in powertrain!
-    const isReversing = state.gear === -1 && state.reverseState === 'reverse';
+    // Braking pedal mapping (while COOKED, throttle is dead -> activeDriveIntent = 0)
+    const isReversing = !state.isCooked && state.gear === -1 && state.reverseState === 'reverse';
     const serviceBrakeInput = isReversing ? clamp(input.throttle, 0, 1) : clamp(input.brake, 0, 1);
-    const activeDriveIntent = isReversing ? clamp(input.brake, 0, 1) : clamp(input.throttle, 0, 1);
+    const activeDriveIntent = state.isCooked
+      ? 0
+      : isReversing
+        ? clamp(input.brake, 0, 1)
+        : clamp(input.throttle, 0, 1);
     const handbrakeInput = clamp(input.handbrake, 0, 1);
     const driftForgiveness = this.balanceConfig.physics_bias.drift_forgiveness;
 
@@ -239,20 +319,73 @@ export class VehicleSolverPlugin implements IModulusPlugin {
     const maxSuspForcePerCorner = totalWeightN * 3.0;
     const bumpLimitM = 0.075;
 
-    // ABS threshold by assist preset (Beginner: active threshold ABS; Sport: late threshold ABS; Pro: off)
-    const absEnabled = !state.aiEnabled && state.assistPreset !== 'pro';
-    const absSlipThreshold = state.assistPreset === 'beginner' ? -0.14 : -0.22;
+    // ABS threshold: AI uses threshold ABS (-0.16 slip per 04_SPEC); Beginner (-0.14); Sport (-0.22); Pro off
+    const absEnabled = state.aiEnabled || state.assistPreset !== 'pro';
+    const absSlipThreshold = state.aiEnabled
+      ? -0.16
+      : state.assistPreset === 'beginner'
+        ? -0.14
+        : -0.22;
 
-    // Downhill grade detection (+forwardWorld.y < 0 means nose pointed downhill).
-    // Steep downhill braking shifts weight off the rear axle; EBD proportioning prevents violent rear-lock snap-spins.
+    // Downhill grade detection (+forwardWorld.y < 0 means nose pointed downhill)
     const downhillGrade = clamp(-state.forwardWorld.y, 0, 0.35);
+
+    // Phase 1 Limping tire grip multiplier (03_SPEC §3: 0.55x tire grip in Limping/Cooked)
+    const bandGripMult =
+      state.damageSeverity === 'limping' || state.damageSeverity === 'cooked' ? 0.55 : 1.0;
+
+    // Rear Pacejka C/E: un-clamped in Pro mode only (03_SPEC §2)
+    const rearLatCE = getRearLateralPacejkaCE(vehicle.pacejkaC, vehicle.pacejkaE, state.assistPreset);
+
+    // Drivetrain coupling & reflected engine inertia for driven wheels (prevents bare-wheel burnout spikes)
+    const drivetrain = build.chassis.drivetrain;
+    const gearRatios = build.drivetrain.gearRatios;
+    const maxGear = gearRatios.length;
+    const activeGearRatio =
+      state.gear === 0
+        ? 0
+        : state.gear === -1
+          ? -(gearRatios[0] * 0.85)
+          : gearRatios[clamp(state.gear - 1, 0, maxGear - 1)] ?? 1.0;
+    const totalGearRatio = activeGearRatio * build.drivetrain.finalDriveRatio;
+    const inGear = state.gear !== 0 && !state.isShifting;
+    const launchRpmCap = vehicle.propulsion === 'diesel' ? 1150 : 2100;
+    const launchRpmRef = vehicle.idleRpm + launchRpmCap * activeDriveIntent;
+    const numDrivenWheels = drivetrain === 'AWD' ? 4 : 2;
+    let preAvgDrivenOmega = 0;
+    for (let i = 0; i < 4; i++) {
+      const isFront = i < 2;
+      if (drivetrain === 'AWD' || (drivetrain === 'FF' ? isFront : !isFront)) {
+        preAvgDrivenOmega += state.wheels[i].angularVelocityRadS;
+      }
+    }
+    preAvgDrivenOmega /= numDrivenWheels;
+    const preImpliedRpm = (preAvgDrivenOmega * totalGearRatio * 60) / (2 * Math.PI);
+    const launchSlipBlend =
+      Math.abs(state.gear) === 1 && preImpliedRpm < launchRpmRef
+        ? clamp((launchRpmRef - preImpliedRpm) / 500, 0, 1)
+        : 0;
+    const reflectedEngInertiaPerDrivenWheel =
+      inGear && state.clutchEngagement > 0.2 && Math.abs(totalGearRatio) > 0.1
+        ? (Math.max(0.08, vehicle.engineRotationalInertiaKgM2) *
+            0.35 *
+            Math.max(0.25, 1 - launchSlipBlend) *
+            totalGearRatio *
+            totalGearRatio *
+            state.clutchEngagement) /
+          numDrivenWheels
+        : 0;
 
     for (let i = 0; i < 4; i++) {
       const w = state.wheels[i];
       const isFront = i < 2;
       const isLeft = i === 0 || i === 2;
+      const isDriven =
+        drivetrain === 'AWD' || (drivetrain === 'FF' ? isFront : !isFront);
       const wheelRadiusM = isFront ? vehicle.wheelRadiusFrontM : vehicle.wheelRadiusRearM;
-      const wheelInertia = Math.max(0.42, vehicle.wheelRotationalInertiaKgM2[i]);
+      const wheelInertia =
+        Math.max(0.42, vehicle.wheelRotationalInertiaKgM2[i]) +
+        (isDriven ? reflectedEngInertiaPerDrivenWheel : 0);
 
       // Dynamic camber angle (negative = top tilted inward)
       const staticCamberRad = (isFront ? sus.camberFrontDeg : sus.camberRearDeg) * DEG_TO_RAD;
@@ -295,7 +428,6 @@ export class VehicleSolverPlugin implements IModulusPlugin {
 
       let brakeTorqueNm = serviceBrakeTorqueNm;
       if (!isFront && handbrakeInput > 0.01) {
-        // Strong hydraulic handbrake locks rear wheels promptly for clean drift initiation
         brakeTorqueNm += (4200 - 1600 * driftForgiveness) * handbrakeInput * w.brakeFadeMultiplier;
       }
       w.brakeTorqueNm = brakeTorqueNm;
@@ -322,7 +454,7 @@ export class VehicleSolverPlugin implements IModulusPlugin {
           }
           omega *= 1 - 0.12 * subDt;
         }
-        w.angularVelocityRadS = clamp(omega, -260, 260);
+        w.angularVelocityRadS = clamp(omega, -450, 450);
         w.rotationAngleRad += w.angularVelocityRadS * dt;
         continue;
       }
@@ -370,8 +502,6 @@ export class VehicleSolverPlugin implements IModulusPlugin {
         pointWorld: suspPointWorld,
       });
 
-      // Scale geometric load transfer by grounded suspension load fraction so wheels cresting a hill
-      // genuinely unload smoothly instead of receiving phantom normal load while airborne/light.
       const groundedLoadFrac = clamp(suspForceN / Math.max(500, staticCornerLoads[i]), 0, 1.35);
       const latSign = isLeft ? 1 : -1;
       const longSign = isFront ? -1 : 1;
@@ -426,14 +556,13 @@ export class VehicleSolverPlugin implements IModulusPlugin {
       const vLong = dot(patchVel, wFwd);
       const vLat = dot(patchVel, wRight);
 
-      // 4. Effective Peak Friction (Pacejka + Load Sensitivity + Thermal/Wear + Surface + Corner Damage + Bias)
+      // 4. Effective Peak Friction (Pacejka + Load Sensitivity + Thermal/Wear + Surface + Limping Damage + Bias)
       const baseMu = isFront ? vehicle.peakTireMuFront : vehicle.peakTireMuRear;
       const loadSensitiveMu = computeLoadSensitiveMu(baseMu, normalLoadN, 3600);
       const surfaceGrip = SURFACE_GRIP[w.surface] ?? 1.0;
       const surfaceBMult = SURFACE_PACEJKA_B_MULT[w.surface] ?? 1.0;
-      const cornerDamageMult = 1 - clamp(state.damageZones[i] ?? 0, 0, 1) * 0.25;
       const effectiveMu =
-        loadSensitiveMu * gripBias * w.thermalGripMultiplier * surfaceGrip * cornerDamageMult;
+        loadSensitiveMu * gripBias * w.thermalGripMultiplier * surfaceGrip * bandGripMult;
       const maxTireForceN = effectiveMu * normalLoadN;
 
       const absCamberDeg = Math.abs(w.camberAngleRad / DEG_TO_RAD);
@@ -451,13 +580,13 @@ export class VehicleSolverPlugin implements IModulusPlugin {
       const speedScaleLat = clamp(Math.hypot(vLong, vLat) / 0.8, 0, 1);
       const slipAngleRad = Math.atan2(vLat, Math.max(Math.abs(vLong), 1.15)) * speedScaleLat;
 
-      // Handbrake rear-lock kinetic drop breaks rear traction smoothly on command for drift initiation,
-      // while soft high-slip rear lateral curvature keeps sustained slides catchable on keyboard.
       const isRearHandbrakeSliding = !isFront && handbrakeInput > 0.12 && state.speedMs > 3.5;
       const handbrakeLatScale = isRearHandbrakeSliding ? 1 - handbrakeInput * (0.74 - 0.38 * driftForgiveness) : 1.0;
       const handbrakeLongScale = isRearHandbrakeSliding ? 1 - handbrakeInput * (0.35 - 0.13 * driftForgiveness) : 1.0;
-      const latPacejkaC = !isFront ? Math.min(1.28, vehicle.pacejkaC) : vehicle.pacejkaC;
-      const latPacejkaE = !isFront ? Math.min(-0.45, vehicle.pacejkaE) : vehicle.pacejkaE;
+
+      // Rear Pacejka C/E un-clamped in Pro mode only (03_SPEC §2)
+      const latPacejkaC = isFront ? vehicle.pacejkaC : rearLatCE.C;
+      const latPacejkaE = isFront ? vehicle.pacejkaE : rearLatCE.E;
 
       let fyPure = -evaluatePacejka(slipAngleRad, {
         B: vehicle.pacejkaB * surfaceBMult,
@@ -475,10 +604,9 @@ export class VehicleSolverPlugin implements IModulusPlugin {
       let accumFx = 0;
       let lastKappa = 0;
 
-      // Proper low-speed longitudinal slip denominator gives crisp standing launch without kappa blowup
       const vLongDenom = Math.max(Math.abs(vLong), 0.75);
-      const longC = Math.min(1.34, vehicle.pacejkaC * 1.01);
-      const longE = Math.min(-0.25, vehicle.pacejkaE);
+      const longC = state.assistPreset === 'pro' ? vehicle.pacejkaC * 1.01 : Math.min(1.34, vehicle.pacejkaC * 1.01);
+      const longE = state.assistPreset === 'pro' ? vehicle.pacejkaE : Math.min(-0.25, vehicle.pacejkaE);
 
       for (let s = 0; s < WHEEL_SPIN_SUBSTEPS; s++) {
         const wheelLinearSpeed = omega * wheelRadiusM;
@@ -509,7 +637,7 @@ export class VehicleSolverPlugin implements IModulusPlugin {
           nextOmega -= Math.sign(nextOmega) * maxPassiveDeltaOmega;
         }
 
-        omega = clamp(nextOmega, -260, 260);
+        omega = clamp(nextOmega, -450, 450);
       }
 
       w.angularVelocityRadS = omega;
@@ -577,7 +705,43 @@ export class VehicleSolverPlugin implements IModulusPlugin {
       });
     }
 
-    // 6. Subtle Caster Self-Centering & High-Speed Yaw Stability Damping
+    // 6. Rigid Clutch Post-Spin RPM Sync (03_SPEC §2):
+    //    Keep engineRpm locked strictly to updated driven wheel omega (<15 RPM slip) at end of tick.
+    if (
+      !state.isCooked &&
+      !state.engineBlown &&
+      inGear &&
+      state.clutchEngagement >= 0.95 &&
+      Math.abs(totalGearRatio) > 0.01
+    ) {
+      let avgDrivenOmega = 0;
+      let groundedDriven = 0;
+      for (let i = 0; i < 4; i++) {
+        const isFront = i < 2;
+        const isDriven = drivetrain === 'AWD' || (drivetrain === 'FF' ? isFront : !isFront);
+        if (isDriven) {
+          avgDrivenOmega += state.wheels[i].angularVelocityRadS;
+          if (state.wheels[i].grounded) groundedDriven++;
+        }
+      }
+      if (groundedDriven > 0) {
+        avgDrivenOmega /= numDrivenWheels;
+        const wheelImpliedRpm = (avgDrivenOmega * totalGearRatio * 60) / (2 * Math.PI);
+        const postSlipBlend =
+          Math.abs(state.gear) === 1 && wheelImpliedRpm < launchRpmRef
+            ? clamp((launchRpmRef - wheelImpliedRpm) / 500, 0, 1)
+            : 0;
+        if (postSlipBlend === 0) {
+          state.engineRpm = clamp(
+            wheelImpliedRpm,
+            vehicle.idleRpm * 0.8,
+            vehicle.revLimiterRpm + 180
+          );
+        }
+      }
+    }
+
+    // 7. Subtle Caster Self-Centering & High-Speed Yaw Stability Damping
     if (state.speedMs > 2.0) {
       const casterStability = (sus.casterFrontDeg / 6.0) * 115 * clamp(state.speedMs / 35, 0, 1.5);
       const yawDampTorque = -state.yawRateRadS * casterStability;
@@ -585,6 +749,11 @@ export class VehicleSolverPlugin implements IModulusPlugin {
       state.torqueAccumulatorWorld.y += state.upWorld.y * yawDampTorque;
       state.torqueAccumulatorWorld.z += state.upWorld.z * yawDampTorque;
     }
+  }
+
+  public dispose(): void {
+    this.unsubscribeReset?.();
+    this.unsubscribeReset = null;
   }
 }
 

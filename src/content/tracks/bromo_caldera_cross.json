@@ -1,0 +1,196 @@
+{
+  "id": "bromo_caldera_cross",
+  "trackVersion": "v2.0.0",
+  "name": "Bromo Caldera Cross",
+  "country": "Indonesia",
+  "description": "Volcanic WRC mixed-surface stage combining 40% paved valley tarmac with 60% loose volcanic ash gravel climbing 95 m around the Tengger caldera rim.",
+  "difficultyStars": 3,
+  "difficulty": "Technical",
+  "kerbWidthM": 0,
+  "runoffWidthM": 3,
+  "barrierProfile": "earth_bank",
+  "propCadenceM": 25,
+  "courseTags": [
+    "rally",
+    "mixed_surface"
+  ],
+  "suggestedLaps": 3,
+  "ambientTempC": 18,
+  "trackTempC": 24,
+  "defaultWidthM": 7,
+  "skyZenithHex": "#1D4ED8",
+  "skyHorizonHex": "#FED7AA",
+  "sunColorHex": "#FDE68A",
+  "groundColorHex": "#6B5B4A",
+  "treeDensity": 0.22,
+  "rockDensity": 0.72,
+  "closed": true,
+  "sectorFractions": [
+    0.33,
+    0.67
+  ],
+  "sectors": [
+    {
+      "index": 0,
+      "name": "S1 · Cemoro Tarmac & Entry",
+      "startT": 0,
+      "endT": 0.33,
+      "surface": "tarmac"
+    },
+    {
+      "index": 1,
+      "name": "S2 · Sea of Sand Gravel Climb",
+      "startT": 0.33,
+      "endT": 0.67,
+      "surface": "gravel"
+    },
+    {
+      "index": 2,
+      "name": "S3 · Caldera Rim Descent",
+      "startT": 0.67,
+      "endT": 1,
+      "surface": "tarmac"
+    }
+  ],
+  "surfaceZones": [
+    {
+      "startT": 0.22,
+      "endT": 0.785,
+      "surface": "gravel"
+    }
+  ],
+  "controlPoints": [
+    {
+      "x": 0,
+      "y": 0.3,
+      "z": 0,
+      "bankDeg": 0
+    },
+    {
+      "x": 0,
+      "y": 0.3,
+      "z": 214.84,
+      "bankDeg": 0
+    },
+    {
+      "x": 22.22,
+      "y": 4.28,
+      "z": 422.27,
+      "bankDeg": 2
+    },
+    {
+      "x": 140.76,
+      "y": 12.26,
+      "z": 570.43,
+      "bankDeg": 3
+    },
+    {
+      "x": 311.14,
+      "y": 22.23,
+      "z": 600.06,
+      "bankDeg": 2
+    },
+    {
+      "x": 474.12,
+      "y": 35.19,
+      "z": 511.16,
+      "bankDeg": -3
+    },
+    {
+      "x": 629.7,
+      "y": 48.15,
+      "z": 555.61,
+      "bankDeg": 3
+    },
+    {
+      "x": 770.45,
+      "y": 62.1,
+      "z": 451.9,
+      "bankDeg": 4
+    },
+    {
+      "x": 800.08,
+      "y": 74.07,
+      "z": 281.51,
+      "bankDeg": 3
+    },
+    {
+      "x": 703.78,
+      "y": 84.03,
+      "z": 125.94,
+      "bankDeg": -3
+    },
+    {
+      "x": 748.23,
+      "y": 92.01,
+      "z": -66.67,
+      "bankDeg": 4
+    },
+    {
+      "x": 822.31,
+      "y": 95,
+      "z": -244.47,
+      "bankDeg": 4
+    },
+    {
+      "x": 711.19,
+      "y": 92.01,
+      "z": -407.45,
+      "bankDeg": 3
+    },
+    {
+      "x": 525.98,
+      "y": 82.04,
+      "z": -437.08,
+      "bankDeg": -3
+    },
+    {
+      "x": 370.41,
+      "y": 70.08,
+      "z": -363,
+      "bankDeg": -2
+    },
+    {
+      "x": 266.69,
+      "y": 56.12,
+      "z": -496.35,
+      "bankDeg": 3
+    },
+    {
+      "x": 118.53,
+      "y": 42.16,
+      "z": -585.25,
+      "bankDeg": 3
+    },
+    {
+      "x": -51.86,
+      "y": 28.21,
+      "z": -540.8,
+      "bankDeg": 2
+    },
+    {
+      "x": -148.16,
+      "y": 16.25,
+      "z": -400.04,
+      "bankDeg": 3
+    },
+    {
+      "x": -118.53,
+      "y": 7.27,
+      "z": -251.88,
+      "bankDeg": 2
+    },
+    {
+      "x": -44.45,
+      "y": 1.29,
+      "z": -148.16,
+      "bankDeg": 0
+    },
+    {
+      "x": 0,
+      "y": 0.3,
+      "z": -81.49,
+      "bankDeg": 0
+    }
+  ]
+}

@@ -4,7 +4,7 @@
     "module": "suspension",
     "subCategory": "geometry",
     "name": "Motorsport MacPherson Strut Coilovers",
-    "description": "Compact, cost-effective coilovers with moderate dynamic camber recovery.",
+    "description": "Compact, predictable coilovers with moderate dynamic camber recovery.",
     "price": 0,
     "starterUnlocked": true,
     "specKey": "MacPherson Strut",
@@ -16,7 +16,7 @@
     "subCategory": "geometry",
     "name": "Forged Unequal-Length Double Wishbone",
     "description": "Maintains optimal negative camber through roll and kerbs while trimming unsprung mass.",
-    "price": 7400,
+    "price": 0,
     "starterUnlocked": true,
     "specKey": "Double Wishbone",
     "modifiers": { "unsprungMassPerCornerKg": 11.5, "rigidityMultiplier": 1.08 }
@@ -27,8 +27,8 @@
     "subCategory": "geometry",
     "name": "Inboard Billet Rocker Pushrod System",
     "description": "Ultra-low unsprung corner weight and rock-steady high-downforce aero platform.",
-    "price": 15200,
-    "starterUnlocked": false,
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "Pushrod Inboard",
     "modifiers": { "unsprungMassPerCornerKg": 8.5, "cgOffsetY": -0.015, "rigidityMultiplier": 1.16 }
   }

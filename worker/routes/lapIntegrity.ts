@@ -291,7 +291,7 @@ export function evaluateLapSubmissionSanity(
   const trackVersion = normalizeTrackVersion(input.trackVersion ?? getTrackSchemaVersion(track) ?? DEFAULT_TRACK_VERSION);
   const physicsVersion = (input.physicsVersion?.trim() || CURRENT_PHYSICS_VERSION).slice(0, 40);
   const rulesetVersion = (input.rulesetVersion?.trim() || CURRENT_RULESET_VERSION).slice(0, 40);
-  const weatherKey = (input.weatherKey?.trim() || 'clear_dry').slice(0, 40);
+  const weatherKey = (input.weatherKey?.trim() || 'dry').slice(0, 40);
   const assistPreset = (input.assistPreset?.trim() || 'beginner').slice(0, 32);
   const transmissionMode = (input.transmissionMode?.trim() || 'auto').slice(0, 16);
 

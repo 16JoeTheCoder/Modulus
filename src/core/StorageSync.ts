@@ -1,4 +1,11 @@
-import { createStarterBuild, PARTS_BY_ID, CHASSIS_BY_ID, STARTER_OWNED_PART_IDS } from '../content';
+import {
+  createStarterBuild,
+  PARTS_BY_ID,
+  CHASSIS_BY_ID,
+  STARTER_OWNED_PART_IDS,
+  TRACKS_BY_ID,
+  TRACKS_CATALOG,
+} from '../content';
 import {
   CURRENT_PHYSICS_VERSION,
   CURRENT_RULESET_VERSION,
@@ -56,8 +63,8 @@ export class StorageSync {
       activeBuild: starter,
       savedBuilds: [starter],
       ownedPartIds: [...STARTER_OWNED_PART_IDS],
-      credits: DEFAULT_BALANCE_CONFIG.economy_bias.starting_credits,
-      selectedTrackId: 'track_gp_circuit',
+      credits: 0,
+      selectedTrackId: TRACKS_CATALOG[0]?.id ?? 'lombok_coastal_gp',
       updatedAt: new Date().toISOString(),
     };
   }
@@ -124,9 +131,22 @@ export class StorageSync {
     const cachedBalance = await this.idbGet<IGlobalBalanceConfig>('balance_config');
 
     if (cachedGarage && cachedGarage.activeBuild) {
+      const validActiveBuild = CHASSIS_BY_ID.has(cachedGarage.activeBuild.chassisId)
+        ? cachedGarage.activeBuild
+        : createStarterBuild();
+      const validSavedBuilds = (cachedGarage.savedBuilds ?? []).filter((b) =>
+        CHASSIS_BY_ID.has(b.chassisId)
+      );
+      const validTrackId = TRACKS_BY_ID.has(cachedGarage.selectedTrackId)
+        ? cachedGarage.selectedTrackId
+        : (TRACKS_CATALOG[0]?.id ?? 'lombok_coastal_gp');
+
       this.state = {
         ...this.state,
         ...cachedGarage,
+        activeBuild: validActiveBuild,
+        savedBuilds: validSavedBuilds.length > 0 ? validSavedBuilds : [validActiveBuild],
+        selectedTrackId: validTrackId,
         ownedPartIds: Array.from(new Set([...STARTER_OWNED_PART_IDS, ...(cachedGarage.ownedPartIds ?? [])])),
       };
     }
@@ -234,9 +254,9 @@ export class StorageSync {
     return this.state.credits;
   }
 
-  public isPartOwned(partOrChassisId: string): boolean {
-    if (this.user?.unlockAll) return true;
-    return this.state.ownedPartIds.includes(partOrChassisId);
+  public isPartOwned(_partOrChassisId: string): boolean {
+    // Credits & shop locks abolished in v2 — everything unlocked Day 1.
+    return true;
   }
 
   /**
@@ -473,10 +493,12 @@ export class StorageSync {
           balanceVersionId: payload.balanceVersionId,
           physicsVersion: payload.physicsVersion ?? CURRENT_PHYSICS_VERSION,
           rulesetVersion: payload.rulesetVersion ?? CURRENT_RULESET_VERSION,
-          weatherKey: payload.weatherKey ?? 'clear_dry',
+          weatherKey: payload.weatherKey ?? 'dry',
           assistPreset: payload.assistPreset ?? 'beginner',
           transmissionMode: payload.transmissionMode ?? 'auto',
           sessionMode: 'time_trial',
+          buildClass: payload.buildClass,
+          inputSource: payload.inputSource,
           lapTimeMs: Math.round(payload.lapTimeMs),
           sectorTimesMs: payload.sectorTimesMs.map((s) => Math.round(s)),
           checkpointMask: payload.checkpointMask,

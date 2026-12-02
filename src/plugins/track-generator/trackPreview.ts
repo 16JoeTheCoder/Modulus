@@ -6,8 +6,6 @@ import {
 } from '../../contracts/simulation';
 import {
   isProgressInSpan,
-  TRACK_KERB_WIDTH_M,
-  TRACK_RUNOFF_WIDTH_M,
   TrackSpline,
 } from '../../core/math/spline';
 import type { ITrackSplineSchema } from '../../core/types';
@@ -373,8 +371,8 @@ export function validateTrackGeometry(schema: ITrackSplineSchema): ITrackGeometr
     centerline: checkCrossings(() => 0),
     roadLeft: checkCrossings((s) => -s.widthM * 0.5),
     roadRight: checkCrossings((s) => s.widthM * 0.5),
-    runoffLeft: checkCrossings((s) => -(s.widthM * 0.5 + TRACK_KERB_WIDTH_M + TRACK_RUNOFF_WIDTH_M)),
-    runoffRight: checkCrossings((s) => s.widthM * 0.5 + TRACK_KERB_WIDTH_M + TRACK_RUNOFF_WIDTH_M),
+    runoffLeft: checkCrossings((s) => -(s.widthM * 0.5 + spline.kerbWidthM + spline.runoffWidthM)),
+    runoffRight: checkCrossings((s) => s.widthM * 0.5 + spline.kerbWidthM + spline.runoffWidthM),
   };
 
   if (selfCrossings.centerline > 0) issues.push(`Centerline self-crossings: ${selfCrossings.centerline}`);

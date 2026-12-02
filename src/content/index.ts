@@ -1,6 +1,6 @@
-import chassisData from './chassis/chassis.json';
-import { ROAD_CHASSIS } from './chassis/roadChassis';
+import { ACTIVE_BRANDS, BRANDS_BY_ID, BRANDS_CATALOG } from './brands';
 import { FACTORY_SETUPS } from './chassis/factorySetups';
+import { HERO_CHASSIS } from './chassis/heroChassis';
 import enginePartsData from './parts/engines.json';
 import drivetrainPartsData from './parts/drivetrain.json';
 import suspensionPartsData from './parts/suspension.json';
@@ -8,24 +8,29 @@ import tirePartsData from './parts/tires.json';
 import brakePartsData from './parts/brakes.json';
 import aeroPartsData from './parts/aero.json';
 import coolingPartsData from './parts/cooling.json';
-import { AUXILIARY_PARTS } from './parts/auxiliaries';
+import {
+  AUXILIARY_PARTS,
+  STOCK_BRAKE_PAD,
+  STOCK_HYBRID_48V_NONE,
+  STOCK_OIL_COOLER,
+} from './parts/auxiliaries';
+import { PILOT_TRACKS } from './tracks';
 
-import switchyardSprintData from './tracks/switchyard_sprint.json';
-import dockyardDriftParkData from './tracks/dockyard_drift_park.json';
-import copperCreekCrossData from './tracks/copper_creek_cross.json';
-import terasSwitchbackData from './tracks/teras_switchback.json';
-import tanjungCoastData from './tracks/tanjung_coast.json';
-import quarryTraverseData from './tracks/quarry_traverse.json';
-import telagaRidgeLongData from './tracks/telaga_ridge_long.json';
-import basaltHighlandsData from './tracks/basalt_highlands.json';
-import gpCircuitData from './tracks/gp_circuit.json';
-import mountainPassData from './tracks/mountain_pass.json';
-import ovalTestData from './tracks/oval_test.json';
+import type {
+  IBrandSpec,
+  IChassisSchema,
+  IPartSchema,
+  ITrackSplineSchema,
+  IVehicleBuildConfig,
+} from '../core/types';
 
-import type { IChassisSchema, IPartSchema, ITrackSplineSchema, IVehicleBuildConfig } from '../core/types';
+export { ACTIVE_BRANDS, BRANDS_BY_ID, BRANDS_CATALOG };
+export type { IBrandSpec };
 
-const legacyChassis = chassisData as unknown as IChassisSchema[];
-export const CHASSIS_CATALOG = [legacyChassis[0], ...ROAD_CHASSIS, ...legacyChassis.slice(1)];
+/**
+ * Phase 1 Active Catalog — Strictly the 5 Playable Hero OE Cars (Zero EVs, Zero Legacy Chassis).
+ */
+export const CHASSIS_CATALOG: IChassisSchema[] = [...HERO_CHASSIS];
 
 export const PARTS_CATALOG: IPartSchema[] = [
   ...(enginePartsData as unknown as IPartSchema[]),
@@ -38,32 +43,10 @@ export const PARTS_CATALOG: IPartSchema[] = [
   ...AUXILIARY_PARTS,
 ];
 
-export const TRACKS_CATALOG: ITrackSplineSchema[] = [
-  switchyardSprintData as unknown as ITrackSplineSchema,
-  dockyardDriftParkData as unknown as ITrackSplineSchema,
-  copperCreekCrossData as unknown as ITrackSplineSchema,
-  terasSwitchbackData as unknown as ITrackSplineSchema,
-  gpCircuitData as unknown as ITrackSplineSchema,
-  mountainPassData as unknown as ITrackSplineSchema,
-  ovalTestData as unknown as ITrackSplineSchema,
-];
-
 /**
- * Staged rally endurance routes validated for <=2 m sampling, terrain clearance,
- * and Rapier trimesh performance — held out of TRACKS_CATALOG until full endurance playtests.
+ * Phase 1 Active Tracks — Strictly the 5 Pilot Maps (1★–5★) exported by `src/content/tracks/index.ts`.
  */
-export const STAGED_TRACKS: ITrackSplineSchema[] = [
-  tanjungCoastData as unknown as ITrackSplineSchema,
-  quarryTraverseData as unknown as ITrackSplineSchema,
-  telagaRidgeLongData as unknown as ITrackSplineSchema,
-  basaltHighlandsData as unknown as ITrackSplineSchema,
-];
-
-export function isDriftCourse(track: ITrackSplineSchema): boolean {
-  return Boolean(
-    track.courseTags?.includes('drift') && !track.courseTags?.includes('endurance')
-  );
-}
+export const TRACKS_CATALOG: ITrackSplineSchema[] = [...PILOT_TRACKS];
 
 export const PARTS_BY_ID = new Map<string, IPartSchema>(
   PARTS_CATALOG.map((part) => [part.id, part])
@@ -77,24 +60,29 @@ export const TRACKS_BY_ID = new Map<string, ITrackSplineSchema>(
   TRACKS_CATALOG.map((track) => [track.id, track])
 );
 
+/** Credits/locks abolished in v2 — every chassis and part is unlocked Day 1. */
 export const STARTER_OWNED_PART_IDS: string[] = [
-  ...CHASSIS_CATALOG.filter((c) => c.starterUnlocked).map((c) => c.id),
-  ...PARTS_CATALOG.filter((p) => p.starterUnlocked).map((p) => p.id),
+  ...CHASSIS_CATALOG.map((c) => c.id),
+  ...PARTS_CATALOG.map((p) => p.id),
 ];
 
-export function createStarterBuild(): IVehicleBuildConfig {
+export function getChassisByBrand(brandId: string): IChassisSchema[] {
+  return CHASSIS_CATALOG.filter((c) => c.brandId === brandId);
+}
+
+function createBaseBuildTemplate(chassis: IChassisSchema, id: string): IVehicleBuildConfig {
   return {
-    id: 'build_starter_apex',
-    name: 'Apex GT-86R Factory',
-    chassisId: 'chassis_apex_fr',
+    id,
+    name: `${chassis.name} OE`,
+    chassisId: chassis.id,
     buildSchemaVersion: 2,
     buildRevision: 1,
-    paintHex: '#00F0FF',
-    accentHex: '#F59E0B',
+    paintHex: chassis.primaryColorHex,
+    accentHex: chassis.accentColorHex,
     equippedPartIds: {
       engineBlockId: 'eng_block_alu',
-      aspirationId: 'eng_asp_na',
-      exhaustId: 'eng_exh_steel',
+      aspirationId: 'eng_asp_single_turbo',
+      exhaustId: 'eng_exh_stainless',
       gearboxId: 'drv_gbx_6h',
       differentialId: 'drv_diff_torsen',
       suspensionId: 'sus_wishbone',
@@ -102,105 +90,115 @@ export function createStarterBuild(): IVehicleBuildConfig {
       tireCompoundId: 'tire_street',
       rotorId: 'brk_rotor_iron',
       caliperId: 'brk_cal_2pot',
-      bodyPanelId: 'aero_body_fiberglass',
+      bodyPanelId: 'aero_body_steel',
       frontSplitterId: 'aero_split_none',
       rearDiffuserId: 'aero_diff_none',
       rearWingId: 'aero_wing_none',
       radiatorId: 'cool_rad_standard',
+      brakePadId: STOCK_BRAKE_PAD,
+      oilCoolerId: STOCK_OIL_COOLER,
+      hybrid48vId: STOCK_HYBRID_48V_NONE,
+      ...(chassis.oeParts ?? {}),
     },
     chassis: {
-      drivetrain: 'FR',
+      drivetrain: chassis.defaultDrivetrain,
       frameMaterial: 'Chromoly',
-      wheelbaseM: 2.57,
-      trackWidthM: 1.68,
+      wheelbaseM: chassis.baseWheelbaseM,
+      trackWidthM: chassis.baseTrackWidthM,
       rollCage: 'None',
       ballastMassKg: 0,
       ballastPositionX: 0.0,
     },
     engine: {
-      layout: 'Flat-4',
+      layout: 'I4',
+      propulsion: chassis.propulsion ?? 'gasoline',
       displacementL: 2.0,
       blockMaterial: 'Aluminum Alloy',
-      aspiration: 'Naturally Aspirated',
-      turboBoostBar: 0.0,
-      camshaftProfile: 0.45,
-      revLimiterRpm: 7250,
-      exhaustMaterial: 'Steel',
+      aspiration: 'Single Turbo',
+      turboBoostBar: 0.8,
+      camshaftProfile: 0.5,
+      revLimiterRpm: 7200,
+      exhaustMaterial: 'Stainless',
       ecuTune: 'Balanced',
     },
     drivetrain: {
-      gearboxType: '6-Spd H',
-      finalDriveRatio: 3.90,
-      gearRatios: [3.10, 2.05, 1.48, 1.16, 0.96, 0.80],
-      flywheelMassKg: 7.5,
+      gearboxType: 'h_pattern',
+      finalDriveRatio: 3.9,
+      gearRatios: [3.25, 2.12, 1.52, 1.15, 0.92, 0.76],
+      flywheelMassKg: 7.0,
       differentialType: 'Torsen',
-      diffAccelLockPct: 35,
-      diffDecelLockPct: 15,
+      diffAccelLockPct: 40,
+      diffDecelLockPct: 20,
     },
     suspension: {
       layout: 'Double Wishbone',
       rideHeightFrontMm: 90,
       rideHeightRearMm: 95,
-      springRateFrontNmm: 65,
-      springRateRearNmm: 60,
-      damperBumpFront: 7,
-      damperBumpRear: 7,
+      springRateFrontNmm: 75,
+      springRateRearNmm: 70,
+      damperBumpFront: 8,
+      damperBumpRear: 8,
       damperReboundFront: 9,
       damperReboundRear: 9,
       arbFrontNmm: 32,
-      arbRearNmm: 26,
+      arbRearNmm: 28,
       camberFrontDeg: -1.6,
       camberRearDeg: -1.2,
       toeFrontDeg: -0.05,
-      toeRearDeg: 0.12,
+      toeRearDeg: 0.10,
       casterFrontDeg: 6.0,
     },
     wheelsAndTires: {
       rimMaterial: 'Cast Alloy',
       rimDiameterIn: 17,
-      tireWidthFrontMm: 215,
-      tireWidthRearMm: 215,
+      tireWidthFrontMm: 225,
+      tireWidthRearMm: 225,
       sidewallProfilePct: 45,
       tireCompound: 'Street',
       coldPressurePsi: 30.0,
     },
     brakes: {
-      rotorDiameterMm: 300,
+      rotorDiameterMm: 320,
       rotorMaterial: 'Cast Iron',
       caliperPistons: '2-Pot',
       brakeBiasFrontPct: 62,
-      brakeDuctOpeningPct: 30,
+      brakeDuctOpeningPct: 40,
     },
     aero: {
-      bodyPanelMaterial: 'Fiberglass',
+      bodyPanelMaterial: 'Steel',
       frontSplitter: 'None',
       rearDiffuser: 'None',
       rearWing: 'None',
       wingAngleDeg: 0,
     },
     fuelAndCooling: {
-      fuelLoadL: 30,
+      fuelLoadL: 40,
       radiatorSpec: 'Standard',
     },
   };
 }
 
 export function createFactoryBuild(chassis: IChassisSchema, id: string): IVehicleBuildConfig {
-  const base = createStarterBuild();
+  const base = createBaseBuildTemplate(chassis, id);
   const setup = FACTORY_SETUPS[chassis.id];
   const drivetrain = { ...base.drivetrain, ...setup?.drivetrain };
 
   return {
     ...base,
     id,
-    name: `${chassis.name} Factory`,
+    name: `${chassis.name} OE`,
     chassisId: chassis.id,
     paintHex: chassis.primaryColorHex,
     accentHex: chassis.accentColorHex,
-    equippedPartIds: { ...base.equippedPartIds, ...setup?.equippedPartIds },
+    equippedPartIds: {
+      ...base.equippedPartIds,
+      ...(chassis.oeParts ?? {}),
+      ...setup?.equippedPartIds,
+    },
     chassis: {
       ...base.chassis,
-      drivetrain: chassis.defaultDrivetrain,
+      ...setup?.chassis,
+      drivetrain: setup?.chassis?.drivetrain ?? chassis.defaultDrivetrain,
       wheelbaseM: chassis.baseWheelbaseM,
       trackWidthM: chassis.baseTrackWidthM,
     },
@@ -212,4 +210,13 @@ export function createFactoryBuild(chassis: IChassisSchema, id: string): IVehicl
     aero: { ...base.aero, ...setup?.aero },
     fuelAndCooling: { ...base.fuelAndCooling, ...setup?.fuelAndCooling },
   };
+}
+
+export function createOeBuildForChassis(chassisId: string, id?: string): IVehicleBuildConfig {
+  const chassis = CHASSIS_BY_ID.get(chassisId) ?? CHASSIS_CATALOG[0];
+  return createFactoryBuild(chassis, id ?? `build_oe_${chassis.id}`);
+}
+
+export function createStarterBuild(): IVehicleBuildConfig {
+  return createOeBuildForChassis('hinode_civic_fl', 'build_starter_hinode_civic_fl');
 }

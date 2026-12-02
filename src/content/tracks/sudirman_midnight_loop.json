@@ -1,0 +1,256 @@
+{
+  "id": "sudirman_midnight_loop",
+  "trackVersion": "v2.0.0",
+  "name": "Sudirman Midnight Loop",
+  "country": "Indonesia",
+  "description": "High-speed Jakarta midnight city circuit combining 3-lane 10.5 m boulevards, tight 7.5 m elevated interchange ramps, and 5-degree beveled Jersey barriers.",
+  "difficultyStars": 2,
+  "difficulty": "Beginner",
+  "kerbWidthM": 0.3,
+  "runoffWidthM": 1.2,
+  "rampRoadWidthM": 7.5,
+  "barrierProfile": "jersey_bevel_5deg",
+  "propCadenceM": 25,
+  "courseTags": [
+    "race",
+    "city"
+  ],
+  "suggestedLaps": 3,
+  "ambientTempC": 28,
+  "trackTempC": 32,
+  "defaultWidthM": 10.5,
+  "skyZenithHex": "#050816",
+  "skyHorizonHex": "#1E293B",
+  "sunColorHex": "#93C5FD",
+  "groundColorHex": "#1E293B",
+  "treeDensity": 0.15,
+  "rockDensity": 0.05,
+  "closed": true,
+  "sectorFractions": [
+    0.35,
+    0.7
+  ],
+  "sectors": [
+    {
+      "index": 0,
+      "name": "S1 · Sudirman Boulevard",
+      "startT": 0,
+      "endT": 0.35,
+      "surface": "tarmac"
+    },
+    {
+      "index": 1,
+      "name": "S2 · Semanggi Elevated Ramp",
+      "startT": 0.35,
+      "endT": 0.7,
+      "surface": "tarmac"
+    },
+    {
+      "index": 2,
+      "name": "S3 · Senayan Express",
+      "startT": 0.7,
+      "endT": 1,
+      "surface": "tarmac"
+    }
+  ],
+  "passingZones": [
+    {
+      "id": "sudirman_main",
+      "name": "Sudirman Main Boulevard",
+      "startT": 0.94,
+      "endT": 0.13
+    },
+    {
+      "id": "gatot_express",
+      "name": "Gatot Express Straight",
+      "startT": 0.5,
+      "endT": 0.61
+    }
+  ],
+  "widthZones": [
+    {
+      "startT": 0.28,
+      "endT": 0.44,
+      "widthM": 7.5
+    },
+    {
+      "startT": 0.75,
+      "endT": 0.87,
+      "widthM": 7.5
+    }
+  ],
+  "controlPoints": [
+    {
+      "x": 0,
+      "y": 0.35,
+      "z": 0,
+      "bankDeg": 0,
+      "widthM": 10.5
+    },
+    {
+      "x": 0,
+      "y": 0.35,
+      "z": 300.69,
+      "bankDeg": 0,
+      "widthM": 10.5
+    },
+    {
+      "x": 0,
+      "y": 0.35,
+      "z": 601.38,
+      "bankDeg": 0,
+      "widthM": 10.5
+    },
+    {
+      "x": 11.56,
+      "y": 0.35,
+      "z": 832.68,
+      "bankDeg": 0,
+      "widthM": 10.5
+    },
+    {
+      "x": 86.74,
+      "y": 0.35,
+      "z": 948.33,
+      "bankDeg": 1,
+      "kerbRight": true,
+      "widthM": 10.5
+    },
+    {
+      "x": 231.3,
+      "y": 1.28,
+      "z": 971.46,
+      "bankDeg": 1,
+      "kerbRight": true,
+      "widthM": 10.5
+    },
+    {
+      "x": 439.47,
+      "y": 3.15,
+      "z": 959.89,
+      "bankDeg": 0,
+      "widthM": 9
+    },
+    {
+      "x": 601.38,
+      "y": 8.75,
+      "z": 878.94,
+      "bankDeg": 3,
+      "widthM": 7.5,
+      "kerbRight": true
+    },
+    {
+      "x": 705.46,
+      "y": 13.42,
+      "z": 717.03,
+      "bankDeg": 4,
+      "widthM": 7.5,
+      "kerbRight": true
+    },
+    {
+      "x": 693.9,
+      "y": 13.42,
+      "z": 531.99,
+      "bankDeg": 3,
+      "widthM": 7.5,
+      "kerbRight": true
+    },
+    {
+      "x": 589.81,
+      "y": 8.75,
+      "z": 416.34,
+      "bankDeg": -2,
+      "widthM": 7.5,
+      "kerbLeft": true
+    },
+    {
+      "x": 520.42,
+      "y": 3.15,
+      "z": 242.86,
+      "bankDeg": 0,
+      "widthM": 10.5
+    },
+    {
+      "x": 543.55,
+      "y": 0.35,
+      "z": 23.13,
+      "bankDeg": 0,
+      "widthM": 10.5
+    },
+    {
+      "x": 566.68,
+      "y": 0.35,
+      "z": -242.86,
+      "bankDeg": 0,
+      "widthM": 10.5
+    },
+    {
+      "x": 531.99,
+      "y": 0.35,
+      "z": -462.6,
+      "bankDeg": 0,
+      "widthM": 10.5
+    },
+    {
+      "x": 439.47,
+      "y": 0.35,
+      "z": -566.68,
+      "bankDeg": 2,
+      "kerbRight": true,
+      "widthM": 10.5
+    },
+    {
+      "x": 300.69,
+      "y": 0.35,
+      "z": -543.55,
+      "bankDeg": -2,
+      "kerbLeft": true,
+      "widthM": 10.5
+    },
+    {
+      "x": 208.17,
+      "y": 0.35,
+      "z": -624.51,
+      "bankDeg": 2,
+      "kerbRight": true,
+      "widthM": 10.5
+    },
+    {
+      "x": 80.95,
+      "y": 5.01,
+      "z": -647.64,
+      "bankDeg": 3,
+      "widthM": 7.5,
+      "kerbRight": true
+    },
+    {
+      "x": -23.13,
+      "y": 8.75,
+      "z": -543.55,
+      "bankDeg": 3,
+      "widthM": 7.5,
+      "kerbRight": true
+    },
+    {
+      "x": -34.69,
+      "y": 5.01,
+      "z": -381.64,
+      "bankDeg": 1,
+      "widthM": 8.5
+    },
+    {
+      "x": 0,
+      "y": 0.35,
+      "z": -231.3,
+      "bankDeg": 0,
+      "widthM": 10.5
+    },
+    {
+      "x": 0,
+      "y": 0.35,
+      "z": -104.08,
+      "bankDeg": 0,
+      "widthM": 10.5
+    }
+  ]
+}

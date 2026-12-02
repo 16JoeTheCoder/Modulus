@@ -147,26 +147,53 @@ export class GhostPlayer {
   /**
    * Estimates live time delta (ms) of the player vs the loaded ghost at the player's
    * current splineProgress (negative = player is ahead of ghost, positive = behind).
+   * Handles wrap-around seamlessly across the `0.99 -> 0.00` Start/Finish boundary.
    */
   public computeLiveDeltaMs(playerSplineProgress: number, playerSimTimeMs: number): number | null {
     const samples = this.bundle?.poseSamples;
     if (!samples || samples.length < 2) return null;
 
-    for (let i = 1; i < samples.length; i++) {
-      const a = samples[i - 1];
-      const b = samples[i];
-      if (
-        b.splineProgress >= a.splineProgress &&
-        playerSplineProgress >= a.splineProgress &&
-        playerSplineProgress <= b.splineProgress
-      ) {
-        const span = Math.max(1e-6, b.splineProgress - a.splineProgress);
-        const alpha = (playerSplineProgress - a.splineProgress) / span;
-        const ghostTimeAtProgress = lerp(a.simTimeMs, b.simTimeMs, alpha);
-        return Math.round(playerSimTimeMs - ghostTimeAtProgress);
+    // Unwrap ghost splineProgress into a continuous monotonic lap coordinate U[0..M-1].
+    // Standing starts at startGrid[0] (~0.998) unwrap to ~-0.002 -> 0.0 -> ... -> ~1.000.
+    const n = samples.length;
+    const unwrapped = new Float64Array(n);
+    const p0 = ((samples[0].splineProgress % 1) + 1) % 1;
+    unwrapped[0] = p0 >= 0.9 ? p0 - 1.0 : p0;
+    for (let i = 1; i < n; i++) {
+      const prevP = ((samples[i - 1].splineProgress % 1) + 1) % 1;
+      const currP = ((samples[i].splineProgress % 1) + 1) % 1;
+      let dp = currP - prevP;
+      if (dp < -0.5) dp += 1.0;
+      else if (dp > 0.5) dp -= 1.0;
+      unwrapped[i] = unwrapped[i - 1] + dp;
+    }
+
+    const pNorm = ((playerSplineProgress % 1) + 1) % 1;
+    // Candidate unwrapped positions covering pre-S/F launch (p-1), main lap (p), and post-finish wrap (p+1)
+    const candidates = [pNorm - 1.0, pNorm, pNorm + 1.0];
+    let bestDeltaMs: number | null = null;
+    let bestTimeError = Infinity;
+
+    for (let c = 0; c < candidates.length; c++) {
+      const targetU = candidates[c];
+      for (let i = 1; i < n; i++) {
+        const uA = unwrapped[i - 1];
+        const uB = unwrapped[i];
+        if (uB >= uA && targetU >= uA && targetU <= uB) {
+          const span = Math.max(1e-7, uB - uA);
+          const alpha = (targetU - uA) / span;
+          const ghostTimeAtProgress = lerp(samples[i - 1].simTimeMs, samples[i].simTimeMs, alpha);
+          const err = Math.abs(playerSimTimeMs - ghostTimeAtProgress);
+          if (err < bestTimeError) {
+            bestTimeError = err;
+            bestDeltaMs = Math.round(playerSimTimeMs - ghostTimeAtProgress);
+          }
+          break;
+        }
       }
     }
-    return null;
+
+    return bestDeltaMs;
   }
 
   private toPose(s: IGhostPoseSample, finished: boolean): IGhostPlaybackPose {

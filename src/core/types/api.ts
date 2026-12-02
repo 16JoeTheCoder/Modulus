@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { InputSourceKind, LeaderboardBuildClass } from '../../contracts/simulation';
 import { GlobalBalanceConfigSchema, type IGlobalBalanceConfig } from './balance';
 import { VehicleBuildConfigSchema, type IVehicleBuildConfig } from './vehicle';
 import type { IAuthUser } from './plugin';
@@ -13,12 +14,13 @@ export const VerifyOtpBodySchema = z.object({
   code: z.string().trim().regex(/^\d{6}$/, 'OTP must be a 6-digit code'),
 });
 
-// Garage & Economy Schemas
+// Garage & Build Persistence Schemas
 export const SaveBuildBodySchema = z.object({
   build: VehicleBuildConfigSchema,
   setActive: z.boolean().optional().default(true),
 });
 
+/** @deprecated Abolished in v2 (everything unlocked Day 1); retained only so untouched `worker/**` compiles. */
 export const PurchasePartBodySchema = z.object({
   partId: z.string().min(1).max(80),
 });
@@ -29,6 +31,10 @@ export const SubmitLapBodySchema = z.object({
   buildId: z.string().min(1).max(80).optional(),
   buildSchemaVersion: z.number().int().min(1).max(100).optional(),
   buildContentHash: z.string().min(1).max(80).optional(),
+  buildClass: z.enum(['oe_stock', 'modified']).optional(),
+  inputSource: z
+    .enum(['keyboard', 'mouse', 'touch', 'gamepad', 'ai', 'remote', 'replay'])
+    .optional(),
   chassisId: z.string().min(1).max(60),
   balanceVersionId: z.string().min(1).max(40),
   physicsVersion: z.string().min(1).max(40).optional(),
@@ -55,6 +61,7 @@ export const AdminPublishConfigBodySchema = z.object({
   notes: z.string().max(300).optional().default(''),
 });
 
+/** @deprecated Credits abolished in v2; retained only so untouched `worker/routes/admin.ts` compiles. */
 export const AdminUserGrantBodySchema = z.object({
   credits_delta: z.number().int().min(-10_000_000).max(10_000_000).optional(),
   credits_exact: z.number().int().min(0).max(10_000_000).optional(),
@@ -69,6 +76,7 @@ export interface ISavedBuildRecord {
   name: string;
   chassisId: string;
   build: IVehicleBuildConfig;
+  buildClass?: LeaderboardBuildClass;
   totalMassKg: number;
   peakPowerHp: number;
   pwrRatio: number;
@@ -95,6 +103,10 @@ export interface ILapLeaderboardEntry {
   assistPreset: string;
   transmissionMode: string;
   sessionMode: string;
+  /** Phase 1 clean 2-tier leaderboard class: `'oe_stock' | 'modified'` (zero credits). */
+  buildClass?: LeaderboardBuildClass;
+  /** Metadata-only input source tag (`'keyboard' | 'mouse' | 'touch' | ...`). */
+  inputSource?: InputSourceKind;
   verificationLevel: 'unverified' | 'local' | 'sanity_checked' | 'verified';
   isLegacyVersion?: boolean;
   lapTimeMs: number;
@@ -127,6 +139,7 @@ export interface IAdminUserSummary {
   id: string;
   email: string;
   role: 'player' | 'admin';
+  /** @deprecated Retained only for untouched `worker/routes/admin.ts`. */
   credits: number;
   unlockAll: boolean;
   buildsCount: number;

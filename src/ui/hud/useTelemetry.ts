@@ -2,7 +2,10 @@ import { useEffect, useState } from 'react';
 import type { ModulusEngine } from '../../core/Engine';
 import type {
   AssistPreset,
+  CookedReason,
+  DamageSeverity,
   DamageZoneTuple,
+  InputSourceKind,
   ReverseState,
   SurfaceType,
   TransmissionMode,
@@ -15,6 +18,7 @@ export interface WheelHudSnapshot {
   brakeTempC: number;
   grounded: boolean;
   surface: SurfaceType;
+  slipRatio: number;
   lockupIntensity: number;
   scrubIntensity: number;
 }
@@ -28,29 +32,40 @@ export interface TelemetrySnapshot {
   revLimiterRpm: number;
   engineLoad: number;
   gear: number;
+  topGear: number;
   isShifting: boolean;
   turboBoostBar: number;
   maxBoostBar: number;
   longitudinalG: number;
   lateralG: number;
+  verticalG: number;
   yawRateRadS: number;
   bodySlipAngleRad: number;
   commandedSteer: number;
+  rackAngleRad: number;
   frontWheelAngleRad: number;
+  clutchEngagement: number;
   reverseState: ReverseState;
   transmissionMode: TransmissionMode;
   assistPreset: AssistPreset;
+  inputSource: InputSourceKind;
   downforceTotalKgf: number;
   diffuserStalled: boolean;
   engineTempC: number;
   engineMaxSafeTempC: number;
+  brakeMaxSafeTempC: number;
   engineLimpMode: boolean;
   engineBlown: boolean;
   fuelLiters: number;
   fuelCapacityL: number;
+  coolantLiters: number;
   tireOptimalWindowC: [number, number];
   wheels: [WheelHudSnapshot, WheelHudSnapshot, WheelHudSnapshot, WheelHudSnapshot];
   damageZones: DamageZoneTuple;
+  damageSeverity: DamageSeverity;
+  isCooked: boolean;
+  cookedReason: CookedReason;
+  frameIntegrity: number;
   lapArmed: boolean;
   currentLap: number;
   currentSector: number;
@@ -81,26 +96,33 @@ function captureSnapshot(engine: ModulusEngine): TelemetrySnapshot {
     revLimiterRpm: snap.revLimiterRpm,
     engineLoad: snap.engineLoad,
     gear: snap.gear,
+    topGear: Math.max(5, comp.build.drivetrain.gearRatios.length),
     isShifting: snap.isShifting,
     turboBoostBar: snap.turboBoostBar,
     maxBoostBar: snap.maxBoostBar,
     longitudinalG: snap.longitudinalG,
     lateralG: snap.lateralG,
+    verticalG: snap.verticalG,
     yawRateRadS: snap.yawRateRadS,
     bodySlipAngleRad: snap.bodySlipAngleRad,
     commandedSteer: snap.commandedSteer,
+    rackAngleRad: snap.rackAngleRad,
     frontWheelAngleRad: snap.frontWheelAngleRad,
+    clutchEngagement: snap.clutchEngagement,
     reverseState: snap.reverseState,
     transmissionMode: snap.transmissionMode,
     assistPreset: snap.assistPreset,
+    inputSource: snap.inputSource ?? 'keyboard',
     downforceTotalKgf: Math.max(0, snap.downforceTotalN / 9.81),
     diffuserStalled: snap.diffuserStalled,
     engineTempC: snap.engineTempC,
     engineMaxSafeTempC: snap.engineMaxSafeTempC,
+    brakeMaxSafeTempC: comp.brakeMaxSafeTempC,
     engineLimpMode: snap.engineLimpMode,
     engineBlown: snap.engineBlown,
     fuelLiters: Math.max(0, snap.fuelLiters),
     fuelCapacityL: Math.max(5, snap.fuelCapacityL),
+    coolantLiters: snap.coolantLiters,
     tireOptimalWindowC: comp.tireOptimalTempWindowC,
     wheels: [
       {
@@ -109,6 +131,7 @@ function captureSnapshot(engine: ModulusEngine): TelemetrySnapshot {
         brakeTempC: snap.wheels[0].brakeTempC,
         grounded: snap.wheels[0].grounded,
         surface: snap.wheels[0].surface,
+        slipRatio: snap.wheels[0].slipRatio,
         lockupIntensity: snap.wheels[0].lockupIntensity,
         scrubIntensity: snap.wheels[0].scrubIntensity,
       },
@@ -118,6 +141,7 @@ function captureSnapshot(engine: ModulusEngine): TelemetrySnapshot {
         brakeTempC: snap.wheels[1].brakeTempC,
         grounded: snap.wheels[1].grounded,
         surface: snap.wheels[1].surface,
+        slipRatio: snap.wheels[1].slipRatio,
         lockupIntensity: snap.wheels[1].lockupIntensity,
         scrubIntensity: snap.wheels[1].scrubIntensity,
       },
@@ -127,6 +151,7 @@ function captureSnapshot(engine: ModulusEngine): TelemetrySnapshot {
         brakeTempC: snap.wheels[2].brakeTempC,
         grounded: snap.wheels[2].grounded,
         surface: snap.wheels[2].surface,
+        slipRatio: snap.wheels[2].slipRatio,
         lockupIntensity: snap.wheels[2].lockupIntensity,
         scrubIntensity: snap.wheels[2].scrubIntensity,
       },
@@ -136,11 +161,16 @@ function captureSnapshot(engine: ModulusEngine): TelemetrySnapshot {
         brakeTempC: snap.wheels[3].brakeTempC,
         grounded: snap.wheels[3].grounded,
         surface: snap.wheels[3].surface,
+        slipRatio: snap.wheels[3].slipRatio,
         lockupIntensity: snap.wheels[3].lockupIntensity,
         scrubIntensity: snap.wheels[3].scrubIntensity,
       },
     ],
     damageZones: snap.damageZones,
+    damageSeverity: snap.damageSeverity,
+    isCooked: snap.isCooked,
+    cookedReason: snap.cookedReason,
+    frameIntegrity: snap.frameIntegrity,
     lapArmed: snap.lapArmed,
     currentLap: snap.lapNumber,
     currentSector: snap.sectorIndex,
@@ -164,7 +194,7 @@ function captureSnapshot(engine: ModulusEngine): TelemetrySnapshot {
 
 /**
  * Throttled ~30Hz rAF telemetry hook for Drive HUD.
- * Runs zero React updates while in Title / Garage / Lab modes.
+ * Runs zero React updates while in Title / Showroom / Lab modes.
  */
 export function useTelemetry(engine: ModulusEngine, active: boolean): TelemetrySnapshot {
   const [snap, setSnap] = useState<TelemetrySnapshot>(() => captureSnapshot(engine));

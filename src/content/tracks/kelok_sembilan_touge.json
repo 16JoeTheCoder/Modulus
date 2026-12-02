@@ -1,0 +1,214 @@
+{
+  "id": "kelok_sembilan_touge",
+  "trackVersion": "v2.0.0",
+  "name": "Kelok Sembilan Touge",
+  "country": "Indonesia",
+  "description": "Narrow 6.5 m West Sumatra mountain pass with rhythmic viaduct switchbacks, 145 m elevation climb up to 12.5% grade, welded Armco barriers, and 12 m cadence poles.",
+  "difficultyStars": 4,
+  "difficulty": "Technical",
+  "kerbWidthM": 0.5,
+  "runoffWidthM": 2,
+  "barrierProfile": "welded_armco",
+  "propCadenceM": 12,
+  "courseTags": [
+    "touge",
+    "race"
+  ],
+  "suggestedLaps": 3,
+  "ambientTempC": 24,
+  "trackTempC": 32,
+  "defaultWidthM": 6.5,
+  "skyZenithHex": "#0369A1",
+  "skyHorizonHex": "#BAE6FD",
+  "sunColorHex": "#FEF3C7",
+  "groundColorHex": "#2F5E38",
+  "treeDensity": 0.85,
+  "rockDensity": 0.55,
+  "closed": true,
+  "sectorFractions": [
+    0.35,
+    0.68
+  ],
+  "sectors": [
+    {
+      "index": 0,
+      "name": "S1 · Gorge Viaduct Climb",
+      "startT": 0,
+      "endT": 0.35,
+      "surface": "tarmac"
+    },
+    {
+      "index": 1,
+      "name": "S2 · Summit Ridge Switchbacks",
+      "startT": 0.35,
+      "endT": 0.68,
+      "surface": "tarmac"
+    },
+    {
+      "index": 2,
+      "name": "S3 · Touge Hairpin Descent",
+      "startT": 0.68,
+      "endT": 1,
+      "surface": "tarmac"
+    }
+  ],
+  "controlPoints": [
+    {
+      "x": 0,
+      "y": 0.23,
+      "z": 0,
+      "bankDeg": 0
+    },
+    {
+      "x": 0,
+      "y": 8.84,
+      "z": 133.38,
+      "bankDeg": 0
+    },
+    {
+      "x": 52.19,
+      "y": 23.65,
+      "z": 272.55,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 173.97,
+      "y": 37.57,
+      "z": 336.34,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": 295.75,
+      "y": 51.37,
+      "z": 278.35,
+      "bankDeg": -3,
+      "kerbLeft": true
+    },
+    {
+      "x": 423.33,
+      "y": 65.16,
+      "z": 318.94,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 527.71,
+      "y": 79.19,
+      "z": 231.96,
+      "bankDeg": 4,
+      "kerbRight": true
+    },
+    {
+      "x": 539.31,
+      "y": 94.19,
+      "z": 86.98,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": 458.12,
+      "y": 108.69,
+      "z": -28.99,
+      "bankDeg": -3,
+      "kerbLeft": true
+    },
+    {
+      "x": 487.11,
+      "y": 123.1,
+      "z": -168.17,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 539.31,
+      "y": 137.92,
+      "z": -307.35,
+      "bankDeg": 4,
+      "kerbRight": true
+    },
+    {
+      "x": 440.72,
+      "y": 144.79,
+      "z": -423.33,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": 295.75,
+      "y": 130.47,
+      "z": -429.12,
+      "bankDeg": 1
+    },
+    {
+      "x": 179.77,
+      "y": 115.88,
+      "z": -342.14,
+      "bankDeg": -3,
+      "kerbLeft": true
+    },
+    {
+      "x": 121.78,
+      "y": 101.6,
+      "z": -214.56,
+      "bankDeg": -3,
+      "kerbLeft": true
+    },
+    {
+      "x": 17.4,
+      "y": 90.29,
+      "z": -179.77,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": -92.78,
+      "y": 76.17,
+      "z": -260.95,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": -214.56,
+      "y": 62.49,
+      "z": -313.14,
+      "bankDeg": 4,
+      "kerbRight": true
+    },
+    {
+      "x": -307.35,
+      "y": 48.56,
+      "z": -214.56,
+      "bankDeg": 3,
+      "kerbRight": true
+    },
+    {
+      "x": -272.55,
+      "y": 33.91,
+      "z": -75.39,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": -168.17,
+      "y": 22.79,
+      "z": -40.59,
+      "bankDeg": -2,
+      "kerbLeft": true
+    },
+    {
+      "x": -63.79,
+      "y": 10.29,
+      "z": -110.18,
+      "bankDeg": 2,
+      "kerbRight": true
+    },
+    {
+      "x": 0,
+      "y": 3.15,
+      "z": -75.39,
+      "bankDeg": 0
+    }
+  ]
+}

@@ -39,8 +39,7 @@ export function App() {
     });
 
     const unsubLap = engine.events.on('lap:finished', (payload) => {
-      const track = engine.getActiveTrack();
-      void storage.recordCompletedLap(payload, track.baseLapRewardCredits);
+      void storage.recordCompletedLap(payload, 0);
     });
 
     return () => {

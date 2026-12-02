@@ -3,8 +3,10 @@ import type {
   AspirationType,
   BlockMaterial,
   BodyPanelMaterial,
+  BodyTemplateId,
   CaliperPistons,
   ChassisBodyStyle,
+  DashArchetypeId,
   DifferentialType,
   DrivetrainLayout,
   EcuTuneMap,
@@ -12,8 +14,12 @@ import type {
   ExhaustMaterial,
   FrameMaterial,
   FrontSplitterSpec,
+  GearboxFamily,
   GearboxType,
   IHardpointMap,
+  IVehicleEquippedParts,
+  PartModuleCategory,
+  PropulsionType,
   Quat,
   RadiatorSpec,
   RearDiffuserSpec,
@@ -28,20 +34,36 @@ import type {
 
 import type {
   AssistPreset,
+  CookedCause,
+  CookedReason,
+  DamageSeverity,
   DamageZoneTuple,
+  IMicroBenchResult,
+  InputSourceKind,
   IVehicleCollisionHull,
   IVehicleImpactPulse,
+  IVehicleStats,
+  LeaderboardBuildClass,
   ReverseState,
   SurfaceType as ContractSurfaceType,
   TransmissionMode,
 } from '../../contracts/simulation';
 
+export type {
+  CookedCause,
+  CookedReason,
+  DamageSeverity,
+  IMicroBenchResult,
+  InputSourceKind,
+  IVehicleStats,
+  LeaderboardBuildClass,
+};
+
 export type WheelIndex = 0 | 1 | 2 | 3; // 0: FL, 1: FR, 2: RL, 3: RR
 export type SurfaceType = ContractSurfaceType;
 
 /**
- * Full 8-Module Vehicle Customization & Tuning Configuration
- * Matches CUSTOMIZATION_SPEC.md parameter-for-parameter.
+ * Full 8-Module Vehicle Customization & Tuning Configuration.
  */
 export interface IVehicleBuildConfig {
   id: string;
@@ -54,25 +76,7 @@ export interface IVehicleBuildConfig {
   accentHex: string;
 
   // Equipped Part IDs from /src/content/parts/*
-  equippedPartIds: {
-    engineBlockId: string;
-    aspirationId: string;
-    exhaustId: string;
-    gearboxId: string;
-    differentialId: string;
-    suspensionId: string;
-    rimId: string;
-    tireCompoundId: string;
-    rotorId: string;
-    caliperId: string;
-    bodyPanelId: string;
-    frontSplitterId: string;
-    rearDiffuserId: string;
-    rearWingId: string;
-    radiatorId: string;
-    brakePadId?: string;
-    oilCoolerId?: string;
-  };
+  equippedPartIds: IVehicleEquippedParts;
 
   // Module 1: Chassis & Monocoque
   chassis: {
@@ -85,13 +89,14 @@ export interface IVehicleBuildConfig {
     ballastPositionX: number; // -1.0 (Rear) to +1.0 (Front), step 0.05
   };
 
-  // Module 2: Engine & Powertrain
+  // Module 2: Engine & Powertrain (Gasoline, Diesel, or 48V Mild Hybrid — NO EVs)
   engine: {
     layout: EngineLayout;
+    propulsion?: PropulsionType;
     displacementL: number;
     blockMaterial: BlockMaterial;
     aspiration: AspirationType;
-    turboBoostBar: number; // 0.3 - 2.5, step 0.1
+    turboBoostBar: number; // 0.0 - 2.5, step 0.1
     camshaftProfile: number; // 0.0 - 1.0, step 0.1
     revLimiterRpm: number;
     exhaustMaterial: ExhaustMaterial;
@@ -105,7 +110,7 @@ export interface IVehicleBuildConfig {
     gearRatios: number[]; // G1 - G7 (0.65 - 4.00, step 0.02)
     flywheelMassKg: number; // 3.5 - 12.0, step 0.5
     differentialType: DifferentialType;
-    diffAccelLockPct: number; // 10 - 100, step 5
+    diffAccelLockPct: number; // 0 - 100, step 5
     diffDecelLockPct: number; // 0 - 100, step 5
   };
 
@@ -133,8 +138,8 @@ export interface IVehicleBuildConfig {
   wheelsAndTires: {
     rimMaterial: RimMaterial;
     rimDiameterIn: number; // 15 - 20, step 1
-    tireWidthFrontMm: number; // 195 - 345, step 10
-    tireWidthRearMm: number; // 195 - 345, step 10
+    tireWidthFrontMm: number; // 155 - 345, step 10
+    tireWidthRearMm: number; // 155 - 345, step 10
     sidewallProfilePct: number; // 30 - 60, step 5
     tireCompound: TireCompound;
     coldPressurePsi: number; // 20 - 38, step 0.5
@@ -172,6 +177,7 @@ export interface IDynoPoint {
   boostBar: number;
 }
 
+/** @deprecated Replaced by `IMicroBenchResult` (`compiled.microBench`) in v2 Phase 1. */
 export interface ISpiderMetrics {
   acceleration: number; // 0 - 100
   topSpeed: number; // 0 - 100
@@ -190,12 +196,17 @@ export interface IEngineeringWarning {
 }
 
 /**
- * Deterministic Compiled Vehicle Specification consumed by 120Hz Physics,
- * 3D Car Assembler, Lab Overlays, and Economy Validation.
+ * Deterministic Compiled Vehicle Specification consumed by 120 Hz Physics,
+ * `<2 ms` 1D Micro-Bench, 3D Car Assembler / Cockpit IK, Unified Lab, and Truth Gates.
  */
 export interface ICompiledVehicle {
   build: IVehicleBuildConfig;
   chassisName: string;
+  brandId: string;
+  dashArchetype: DashArchetypeId;
+  bodyTemplate: BodyTemplateId;
+  propulsion: PropulsionType;
+  gearboxFamily: GearboxFamily;
   bodyStyle: ChassisBodyStyle;
 
   // Mass & Inertia
@@ -228,7 +239,7 @@ export interface ICompiledVehicle {
   collisionHull: IVehicleCollisionHull;
   steeringLockDeg: number;
 
-  // Powertrain & Gearbox
+  // Powertrain, 48V ISG & Gearbox
   idleRpm: number;
   redlineRpm: number;
   revLimiterRpm: number;
@@ -244,6 +255,10 @@ export interface ICompiledVehicle {
   maxBoostBar: number;
   turboSpoolRate: number;
   fuelBurnRateLPerSecAtMaxPower: number;
+  /** Optional 48V Mild Hybrid ISG torque-fill & regen parameters (0 for pure gas/diesel). */
+  isgTorqueNm?: number;
+  isgPowerKw?: number;
+  isgRegenTorqueNm?: number;
   dynoCurve: IDynoPoint[];
 
   // Aerodynamics
@@ -267,24 +282,29 @@ export interface ICompiledVehicle {
   brakeMaxSafeTempC: number;
   brakeColdBiteFactor: number;
 
-  // Thermals
+  // Thermals & Coolant
   radiatorCoolingKw: number;
+  coolantCapacityL?: number;
   engineThermalCapacityJPerC: number;
   engineMaxSafeTempC: number;
   engineHeatMultiplier: number;
   brakeCoolingFactor: number;
 
-  // Cost & Gamified Summary
-  estimatedBuildValueCredits: number;
+  // Honest <2ms 1D Micro-Bench & Engineering Diagnostics
+  microBench: IMicroBenchResult;
+  stats?: IVehicleStats;
   estimatedTopSpeedKph: number;
-  spider: ISpiderMetrics;
+  /** @deprecated Abolished in v2 (zero credits). */
+  estimatedBuildValueCredits?: number;
+  /** @deprecated Abolished in v2 (`SpiderChart.tsx` deleted; read `microBench`). */
+  spider?: ISpiderMetrics;
   warnings: IEngineeringWarning[];
 }
 
 export interface IInputState {
   throttle: number; // 0..1
   brake: number; // 0..1
-  steer: number; // -1 (right) .. +1 (left) or signed convention: +1 = left turn, -1 = right turn
+  steer: number; // -1 (right) .. +1 (left)
   handbrake: number; // 0..1
   clutch: number; // 0..1
   gearUp: boolean;
@@ -293,7 +313,7 @@ export interface IInputState {
   /** Rising edge of brake/S press for deterministic reverse-on-fresh-press at standstill. */
   brakeFreshPress?: boolean;
   reverseRequest?: boolean;
-  inputSource: 'keyboard' | 'touch' | 'gamepad' | 'ai' | 'remote' | 'replay';
+  inputSource: InputSourceKind;
 }
 
 export interface IPointForceRequest {
@@ -359,18 +379,26 @@ export interface IVehicleRuntimeState {
   speedKph: number;
   longitudinalG: number;
   lateralG: number;
+  /**
+   * NET vertical acceleration along vehicle local up-axis in Gs, EXCLUDING 1g static gravity
+   * (`0.0` at rest on flat tarmac; `+` upward bump/compression, `-` crest/drop).
+   * Consumed directly by 120 Hz 3-DOF cockpit head-jolt (`07_SPEC` §1) without subtracting 1.0.
+   */
+  verticalG: number;
   yawRateRadS: number;
   bodySlipAngleRad: number;
 
-  // Steering & Controls Telemetry
+  // Steering, Universal 4.5 rad/s Rack Cap & Controls Telemetry
   rawSteerInput: number;
   commandedSteer: number;
+  /** Physical steering rack angle in radians after `MAX_RACK_SPEED_RAD_S = 4.5 rad/s` cap; zeroed on `vehicle:reset`. */
+  rackAngleRad: number;
   frontWheelAngleRad: number;
   reverseState: ReverseState;
   transmissionMode: TransmissionMode;
   assistPreset: AssistPreset;
 
-  // Powertrain Runtime
+  // Powertrain & Shift-Timing Runtime
   engineRpm: number;
   engineTorqueNm: number;
   enginePowerHp: number;
@@ -380,8 +408,13 @@ export interface IVehicleRuntimeState {
   shiftTimerS: number;
   isShifting: boolean;
   shiftDirection: -1 | 0 | 1;
-  clutchEngagement: number; // 0..1
+  /** Active gearbox torque-cut shift duration in seconds (`0.180` H-pattern, `0.095` Sequential, `0.035` 7-DCT). */
+  activeShiftDurationS: number;
+  /** Normalized shift progress `[0..1]` (`0` when not shifting, `0 -> 1` across `activeShiftDurationS`). */
+  shiftProgress01: number;
+  clutchEngagement: number; // 0..1 (`< 0.95` depresses left clutch foot)
   fuelLiters: number;
+  coolantLiters: number;
 
   // Aerodynamics Runtime
   downforceFrontN: number;
@@ -400,8 +433,17 @@ export interface IVehicleRuntimeState {
   // 4-Corner Wheel States (0: FL, 1: FR, 2: RL, 3: RR)
   wheels: [IWheelRuntimeState, IWheelRuntimeState, IWheelRuntimeState, IWheelRuntimeState];
 
-  // Progressive Damage (10 zones: 0..1) & Latest Impact Pulse
+  // Phase 1 Lean Limp -> COOKED BEYOND REPAIR Damage State (10 zones: index 9 = 'driveline')
   damageZones: DamageZoneTuple;
+  damageSeverity: DamageSeverity;
+  isCooked: boolean;
+  cookedReason: CookedReason;
+  /** Structural chassis integrity [0..1], default `1.0` (`<= 0.15` triggers `cookedReason: 'frame'`). */
+  frameIntegrity: number;
+  /** Accumulated normal collision impulse (N·s) above `3,500 N·s` filter. */
+  cumulativeNormalImpulseNs: number;
+  /** Simulation time (s) when last structural normal-impulse damage was applied (`0.20s` cooldown). */
+  lastDamageImpulseTimeS: number;
   lastImpact: IVehicleImpactPulse | null;
 
   // Per-Tick Force Accumulators consumed by physics-rapier
@@ -427,6 +469,194 @@ export interface IVehicleRuntimeState {
   lapValid: boolean;
 }
 
+// ============================================================================
+// 6-RULE BEGINNER MECHANIC CARD & OE STOCK CLASSIFICATION (05_SPEC §2)
+// ============================================================================
+
+export type MechanicFaultId =
+  | 'engine_overheat'
+  | 'brake_fade'
+  | 'front_lockup'
+  | 'rear_wheelspin_or_scrub'
+  | 'bottomed_out'
+  | 'top_gear_limiter';
+
+export interface IMechanicDiagnosis {
+  faultId: MechanicFaultId;
+  priority: 1 | 2 | 3 | 4 | 5 | 6;
+  headline: string;
+  targetModule: PartModuleCategory;
+  suggestedFix: string;
+}
+
+export interface ILapTelemetryPeaks {
+  /** Peak engine temperature (°C) observed during the stint/lap. */
+  engineTempC: number;
+  /** Compiled `engineMaxSafeTempC` (°C) for the active build. */
+  engineMaxSafeTempC: number;
+  /** True if engine entered thermal limp mode during the stint/lap. */
+  engineLimpMode: boolean;
+  /** Peak brake rotor temperature (°C) across all 4 corners. */
+  peakBrakeTempC: number;
+  /** Compiled `brakeMaxSafeTempC` (°C) fade threshold for the active build. */
+  brakeFadeThresholdC: number;
+  /** Peak front-axle lockup intensity [0..1]. */
+  peakFrontLockup: number;
+  /** Peak rear-axle longitudinal wheelspin / slip ratio magnitude. */
+  peakRearSlip: number;
+  /** Peak lateral/combined tire scrub intensity [0..1]. */
+  peakScrub: number;
+  /** Total suspension bottom-out count during the stint/lap. */
+  bottomedOutCount: number;
+  /** True if ground-effect diffuser stalled during the stint/lap. */
+  diffuserStalled: boolean;
+  /** Cumulative seconds spent on rev limiter in top gear. */
+  topGearLimiterTimeS: number;
+}
+
+/**
+ * Evaluates the 6 priority-ordered Plain-English Mechanic Card rules (`05_SPEC` §2),
+ * returning ONLY the highest-priority triggered fault (or `null` on a clean mechanical run).
+ */
+export function evaluateMechanicDiagnosis(peaks: ILapTelemetryPeaks): IMechanicDiagnosis | null {
+  if (peaks.engineTempC >= peaks.engineMaxSafeTempC - 5 || peaks.engineLimpMode) {
+    return {
+      faultId: 'engine_overheat',
+      priority: 1,
+      headline: 'Engine overheated & cut power.',
+      targetModule: 'cooling',
+      suggestedFix: 'Radiator',
+    };
+  }
+  if (peaks.peakBrakeTempC >= peaks.brakeFadeThresholdC) {
+    return {
+      faultId: 'brake_fade',
+      priority: 2,
+      headline: 'Brakes faded on heavy stops.',
+      targetModule: 'brakes',
+      suggestedFix: 'Slotted/Carbon Rotors',
+    };
+  }
+  if (peaks.peakFrontLockup > 0.35) {
+    return {
+      faultId: 'front_lockup',
+      priority: 3,
+      headline: 'Front wheels locked under braking.',
+      targetModule: 'brakes',
+      suggestedFix: 'Brake Bias / Pads',
+    };
+  }
+  if (peaks.peakRearSlip > 0.40 || peaks.peakScrub > 0.45) {
+    return {
+      faultId: 'rear_wheelspin_or_scrub',
+      priority: 4,
+      headline: 'Tires lost grip exiting corners.',
+      targetModule: 'tires',
+      suggestedFix: 'Compound / Width',
+    };
+  }
+  if (peaks.bottomedOutCount >= 3 || peaks.diffuserStalled) {
+    return {
+      faultId: 'bottomed_out',
+      priority: 5,
+      headline: 'Floor scraped and unsettled the car.',
+      targetModule: 'suspension',
+      suggestedFix: 'Ride Height / Springs',
+    };
+  }
+  if (peaks.topGearLimiterTimeS > 1.5) {
+    return {
+      faultId: 'top_gear_limiter',
+      priority: 6,
+      headline: 'Topped out early on the straight.',
+      targetModule: 'drivetrain',
+      suggestedFix: 'Taller Final Drive',
+    };
+  }
+  return null;
+}
+
+/** Maps a terminal `COOKED BEYOND REPAIR` failure cause to a Mechanic Card CTA target module. */
+export function diagnoseCookedReason(reason: CookedReason): IMechanicDiagnosis | null {
+  if (!reason) return null;
+  switch (reason) {
+    case 'overheat':
+      return {
+        faultId: 'engine_overheat',
+        priority: 1,
+        headline: 'Engine cooked beyond repair from extreme overheating.',
+        targetModule: 'cooling',
+        suggestedFix: 'Radiator',
+      };
+    case 'frame':
+      return {
+        faultId: 'bottomed_out',
+        priority: 1,
+        headline: 'Chassis frame integrity collapsed from heavy impacts.',
+        targetModule: 'chassis',
+        suggestedFix: 'Frame / Roll Cage',
+      };
+    case 'driveline':
+      return {
+        faultId: 'top_gear_limiter',
+        priority: 1,
+        headline: 'Driveline severed beyond repair.',
+        targetModule: 'drivetrain',
+        suggestedFix: 'Gearbox / Differential',
+      };
+    case 'fuel':
+      return {
+        faultId: 'engine_overheat',
+        priority: 1,
+        headline: 'Fuel tank ran dry mid-stint.',
+        targetModule: 'cooling',
+        suggestedFix: 'Fuel Load',
+      };
+    case 'hubs':
+      return {
+        faultId: 'bottomed_out',
+        priority: 1,
+        headline: 'Wheel hubs sheared beyond repair.',
+        targetModule: 'suspension',
+        suggestedFix: 'Suspension Geometry',
+      };
+    case 'knock':
+      return {
+        faultId: 'engine_overheat',
+        priority: 1,
+        headline: 'Severe detonation destroyed engine internals.',
+        targetModule: 'engine',
+        suggestedFix: 'Boost / ECU Tune',
+      };
+  }
+}
+
+/** Deterministic comparison of a build's mechanical configuration against its factory OE spec. */
+export function isOeStockBuild(build: IVehicleBuildConfig, oeBuild: IVehicleBuildConfig): boolean {
+  if (build.chassisId !== oeBuild.chassisId) return false;
+  const stripCosmetics = (b: IVehicleBuildConfig) => ({
+    chassisId: b.chassisId,
+    equippedPartIds: b.equippedPartIds,
+    chassis: b.chassis,
+    engine: b.engine,
+    drivetrain: b.drivetrain,
+    suspension: b.suspension,
+    wheelsAndTires: b.wheelsAndTires,
+    brakes: b.brakes,
+    aero: b.aero,
+    fuelAndCooling: b.fuelAndCooling,
+  });
+  return JSON.stringify(stripCosmetics(build)) === JSON.stringify(stripCosmetics(oeBuild));
+}
+
+export function classifyLeaderboardBuildClass(
+  build: IVehicleBuildConfig,
+  oeBuild?: IVehicleBuildConfig | null
+): LeaderboardBuildClass {
+  if (!oeBuild) return 'modified';
+  return isOeStockBuild(build, oeBuild) ? 'oe_stock' : 'modified';
+}
+
 export const VEHICLE_TUNING_LIMITS = {
   wheelbaseM: { min: 2.0, max: 3.2 },
   trackWidthM: { min: 1.3, max: 2.0 },
@@ -443,7 +673,26 @@ export const VehicleBuildConfigSchema = z.object({
   buildRevision: z.number().int().min(1).optional(),
   paintHex: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
   accentHex: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
-  equippedPartIds: z.record(z.string(), z.string()),
+  equippedPartIds: z.object({
+    engineBlockId: z.string(),
+    aspirationId: z.string(),
+    exhaustId: z.string(),
+    gearboxId: z.string(),
+    differentialId: z.string(),
+    suspensionId: z.string(),
+    rimId: z.string(),
+    tireCompoundId: z.string(),
+    rotorId: z.string(),
+    caliperId: z.string(),
+    bodyPanelId: z.string(),
+    frontSplitterId: z.string(),
+    rearDiffuserId: z.string(),
+    rearWingId: z.string(),
+    radiatorId: z.string(),
+    brakePadId: z.string().optional(),
+    oilCoolerId: z.string().optional(),
+    hybrid48vId: z.string().optional(),
+  }),
   chassis: z.object({
     drivetrain: z.enum(['FF', 'FR', 'MR', 'RR', 'AWD']),
     frameMaterial: z.enum(['Mild Steel', 'Chromoly', 'Aluminum', 'Carbon Monocoque']),
@@ -455,6 +704,7 @@ export const VehicleBuildConfigSchema = z.object({
   }),
   engine: z.object({
     layout: z.enum(['I3', 'I4', 'I4 Diesel', 'Flat-4', 'I6', 'V6', 'V8', 'Rotary']),
+    propulsion: z.enum(['gasoline', 'diesel', 'mild_hybrid_48v']).optional(),
     displacementL: z.number().min(VEHICLE_TUNING_LIMITS.displacementL.min).max(VEHICLE_TUNING_LIMITS.displacementL.max),
     blockMaterial: z.enum(['Cast Iron', 'Aluminum Alloy', 'Billet Magnesium']),
     aspiration: z.enum(['Naturally Aspirated', 'Single Turbo', 'Twin-Turbo', 'Supercharger']),
@@ -465,7 +715,15 @@ export const VehicleBuildConfigSchema = z.object({
     ecuTune: z.enum(['Eco / Endurance', 'Balanced', 'Qualifying Attack']),
   }),
   drivetrain: z.object({
-    gearboxType: z.enum(['5-Spd H', '6-Spd H', '6-Spd Sequential', '7-Spd Dual-Clutch']),
+    gearboxType: z.enum([
+      'h_pattern',
+      'sequential',
+      'dct_7',
+      '5-Spd H',
+      '6-Spd H',
+      '6-Spd Sequential',
+      '7-Spd Dual-Clutch',
+    ]),
     finalDriveRatio: z.number().min(2.8).max(5.2),
     gearRatios: z.array(z.number().min(0.65).max(4.0)).min(5).max(7),
     flywheelMassKg: z.number().min(3.5).max(12.0),

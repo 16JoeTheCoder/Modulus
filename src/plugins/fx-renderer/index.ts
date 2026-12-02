@@ -11,12 +11,51 @@ import {
   readVehicleSnapshot,
 } from '../../ui/engineBridge';
 import { getPlayerSettings, type MotionPreset } from '../../ui/settingsStore';
+import {
+  advanceHeadJoltFrame,
+  computeChaseCameraParams,
+  computeCockpitFovDeg,
+  createHeadJoltState,
+  HEAD_JOLT_HORIZON_LOCK,
+  MOBILE_CAMERA_FAR_MAX_M,
+  MOBILE_COCKPIT_EYE_OFFSET_Y,
+  MOBILE_COCKPIT_EYE_OFFSET_Z,
+  resetHeadJoltState,
+  type IHeadJoltState,
+} from './headJolt';
 import { buildSurfaceFxRig, type ISurfaceFxRig } from './particlesAndSkids';
-import { buildDualEnvironmentRig, type IDualEnvironmentRig } from './studioAndSky';
+import {
+  buildDualEnvironmentRig,
+  isMobileViewport,
+  type IDualEnvironmentRig,
+} from './studioAndSky';
+
+export {
+  advanceHeadJoltFrame,
+  computeChaseCameraParams,
+  computeCockpitFovDeg,
+  createHeadJoltState,
+  HEAD_JOLT_C,
+  HEAD_JOLT_DT,
+  HEAD_JOLT_HORIZON_LOCK,
+  HEAD_JOLT_K,
+  HEAD_JOLT_OMEGA_N,
+  HEAD_JOLT_ZETA,
+  MOBILE_CAMERA_FAR_MAX_M,
+  MOBILE_COCKPIT_EYE_OFFSET_Y,
+  MOBILE_COCKPIT_EYE_OFFSET_Z,
+  resetHeadJoltState,
+  stepHeadJolt120Hz,
+  type IHeadJoltOutput,
+  type IHeadJoltState,
+  type IHeadJoltStepInput,
+} from './headJolt';
+
+const DEG2RAD = Math.PI / 180;
 
 class FxRendererController implements IModulusPlugin {
   public readonly id = 'fx-renderer';
-  public readonly version = '1.0.0';
+  public readonly version = '2.0.0';
   public readonly priority = 90;
 
   private ctx: IEngineContext | null = null;
@@ -38,25 +77,22 @@ class FxRendererController implements IModulusPlugin {
   private prevPinchDist: number | null = null;
 
   // Chase & Cockpit Camera State
-  private chaseCamPos = new THREE.Vector3(0, 2.5, -6.5);
-  private chaseLookAt = new THREE.Vector3(0, 0.8, 2);
-  private smoothedFov = 64;
+  private chaseCamPos = new THREE.Vector3(0, 1.8, -5.0);
+  private chaseLookAt = new THREE.Vector3(0, 1.08, 2);
+  private smoothedFov = 54;
   private chaseInitialized = false;
   private lastRenderMs = 0;
+  private elapsedSec = 0;
 
-  // Cockpit Dynamic Motion & Impact Shake State
+  // 120 Hz 3-DOF Head-Jolt Spring-Damper State (`07_SPEC` §1)
+  private readonly headJoltState: IHeadJoltState = createHeadJoltState();
   private motionPreset: MotionPreset = getPlayerSettings().motionPreset;
-  private smoothedLookApexX = 0;
-  private smoothedLongHeadZ = 0;
-  private smoothedLatHeadX = 0;
+  private gForceMotion = 0.70;
   private impactShakeAmp = 0;
   private impactShakeTime = 0;
   private lastImpactSeq = -1;
-  private lastForwardGear = 0;
-  private shiftKick = 0;
-  private shiftAge = 0;
 
-  // Reusable scratch math objects
+  // Reusable scratch math objects (zero per-frame GC)
   private readonly prevPos = new THREE.Vector3();
   private readonly currPos = new THREE.Vector3();
   private readonly interpPos = new THREE.Vector3();
@@ -69,6 +105,13 @@ class FxRendererController implements IModulusPlugin {
   private readonly desiredPos = new THREE.Vector3();
   private readonly desiredLook = new THREE.Vector3();
   private readonly localOffset = new THREE.Vector3();
+  private readonly horizonQuat = new THREE.Quaternion();
+  private readonly alignUpQuat = new THREE.Quaternion();
+  private readonly camBaseQuat = new THREE.Quaternion();
+  private readonly headRotEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly headRotQuat = new THREE.Quaternion();
+  private readonly worldUp = new THREE.Vector3(0, 1, 0);
+  private readonly camLookMat = new THREE.Matrix4();
 
   // Bound event listeners
   private boundPointerDown: (e: PointerEvent) => void;
@@ -84,13 +127,22 @@ class FxRendererController implements IModulusPlugin {
     this.boundWheel = (e) => this.onWheel(e);
     this.boundSettingsChanged = () => {
       this.motionPreset = getPlayerSettings().motionPreset;
+      this.syncControlSettings();
     };
+  }
+
+  private syncControlSettings(): void {
+    const cs = this.ctx?.getControlSettings?.();
+    if (cs && typeof cs.gForceMotion === 'number' && Number.isFinite(cs.gForceMotion)) {
+      this.gForceMotion = Math.max(0, Math.min(1, cs.gForceMotion));
+    }
   }
 
   public init(ctx: IEngineContext): void {
     this.ctx = ctx;
     this.lastRenderMs = performance.now();
     this.lastInteractMs = this.lastRenderMs;
+    this.syncControlSettings();
 
     this.envRig = buildDualEnvironmentRig(ctx.scene, ctx.getActiveTrack());
     this.surfaceFx = buildSurfaceFxRig(ctx.scene);
@@ -108,6 +160,8 @@ class FxRendererController implements IModulusPlugin {
 
     this.unsubs.push(
       ctx.events.on('mode:changed', () => {
+        resetHeadJoltState(this.headJoltState);
+        this.impactShakeAmp = 0;
         this.applyVisualMode();
         this.surfaceFx?.clear();
         this.chaseInitialized = false;
@@ -116,7 +170,10 @@ class FxRendererController implements IModulusPlugin {
         if (this.envRig && this.ctx) {
           this.envRig.updateTrackTheme(schema, this.ctx.scene, this.ctx.getVisualMode());
           if (this.ctx.getVisualMode() === 'track') {
-            this.ctx.camera.far = this.envRig.getRecommendedCameraFar(schema);
+            const rawFar = this.envRig.getRecommendedCameraFar(schema);
+            this.ctx.camera.far = isMobileViewport()
+              ? Math.min(rawFar, MOBILE_CAMERA_FAR_MAX_M)
+              : rawFar;
             this.ctx.camera.updateProjectionMatrix();
           }
         }
@@ -124,10 +181,15 @@ class FxRendererController implements IModulusPlugin {
         this.chaseInitialized = false;
       }),
       ctx.events.on('vehicle:reset', () => {
+        resetHeadJoltState(this.headJoltState);
+        this.impactShakeAmp = 0;
         this.surfaceFx?.clear();
         this.chaseInitialized = false;
-        this.lastForwardGear = 0;
-        this.shiftKick = 0;
+      }),
+      ctx.events.on('controls:changed', ({ settings }) => {
+        if (typeof settings.gForceMotion === 'number' && Number.isFinite(settings.gForceMotion)) {
+          this.gForceMotion = Math.max(0, Math.min(1, settings.gForceMotion));
+        }
       }),
       ctx.events.on('camera:preset', ({ preset }) => {
         this.onCameraPresetChanged(preset);
@@ -146,6 +208,8 @@ class FxRendererController implements IModulusPlugin {
     } else if (preset === 'orbit') {
       this.targetOrbitDist = 6.2;
       this.targetOrbitPitch = 0.34;
+    } else if (preset === 'cockpit') {
+      resetHeadJoltState(this.headJoltState);
     }
   }
 
@@ -208,23 +272,28 @@ class FxRendererController implements IModulusPlugin {
   private applyVisualMode(): void {
     if (!this.ctx || !this.envRig) return;
     const mode = this.ctx.getVisualMode();
+    const mobile = isMobileViewport();
     this.envRig.setMode(mode, this.ctx.scene, this.ctx.getActiveTrack());
     if (this.surfaceFx) {
       this.surfaceFx.group.visible = mode === 'track';
     }
     if (mode === 'lab') {
-      this.lastForwardGear = 0;
-      this.shiftKick = 0;
       this.targetOrbitDist = 5.4;
       this.targetOrbitPitch = 0.27;
       this.smoothedFov = 46;
       this.ctx.camera.fov = 46;
-      this.ctx.camera.far = 2400;
+      this.ctx.camera.far = mobile ? Math.min(1800, MOBILE_CAMERA_FAR_MAX_M) : 2400;
       this.ctx.camera.updateProjectionMatrix();
     } else {
-      this.smoothedFov = 58;
-      this.ctx.camera.fov = 58;
-      this.ctx.camera.far = this.envRig.getRecommendedCameraFar(this.ctx.getActiveTrack());
+      const rawFar = this.envRig.getRecommendedCameraFar(this.ctx.getActiveTrack());
+      this.ctx.camera.far = mobile ? Math.min(rawFar, MOBILE_CAMERA_FAR_MAX_M) : rawFar;
+      const preset = getCameraPresetSafe(this.ctx);
+      const initialFov =
+        preset === 'cockpit'
+          ? computeCockpitFovDeg(0, this.ctx.camera.aspect, mobile)
+          : computeChaseCameraParams(0, this.ctx.camera.aspect, this.motionPreset === 'reduced').vFovDeg;
+      this.smoothedFov = initialFov;
+      this.ctx.camera.fov = initialFov;
       this.ctx.camera.updateProjectionMatrix();
     }
   }
@@ -235,13 +304,14 @@ class FxRendererController implements IModulusPlugin {
     const nowMs = performance.now();
     const dt = Math.min(0.05, Math.max(0.001, (nowMs - this.lastRenderMs) / 1000));
     this.lastRenderMs = nowMs;
+    this.elapsedSec += dt;
 
     const mode = this.ctx.getVisualMode();
     const cam = this.ctx.camera;
     const damp = 1 - Math.exp(-dt * 9.5);
+    const mobile = isMobileViewport();
 
     if (mode === 'lab') {
-      // Gentle showcase auto-turntable drift when user is idle
       if (this.activePointers.size === 0 && nowMs - this.lastInteractMs > 3800) {
         this.targetOrbitYaw += dt * 0.11;
       }
@@ -260,7 +330,6 @@ class FxRendererController implements IModulusPlugin {
       cam.up.set(0, 1, 0);
       cam.lookAt(0, focusY, 0);
 
-      // Smooth Lab studio FOV (46 deg for flattering low-distortion hero proportion)
       if (Math.abs(cam.fov - 46) > 0.05) {
         cam.fov += (46 - cam.fov) * damp;
         cam.updateProjectionMatrix();
@@ -269,6 +338,11 @@ class FxRendererController implements IModulusPlugin {
     }
 
     // === TRACK MODE ===
+    if (mobile && cam.far > MOBILE_CAMERA_FAR_MAX_M) {
+      cam.far = MOBILE_CAMERA_FAR_MAX_M;
+      cam.updateProjectionMatrix();
+    }
+
     this.prevPos.set(state.prevPosition.x, state.prevPosition.y, state.prevPosition.z);
     this.currPos.set(state.position.x, state.position.y, state.position.z);
     this.interpPos.lerpVectors(this.prevPos, this.currPos, alpha);
@@ -290,16 +364,17 @@ class FxRendererController implements IModulusPlugin {
     const preset = getCameraPresetSafe(this.ctx);
     const snap = readVehicleSnapshot(this.ctx);
     const anchors = getCockpitAnchors(this.ctx.getCompiledVehicle());
-    const motionScale =
-      this.motionPreset === 'reduced' ? 0 : this.motionPreset === 'dynamic' ? 1.45 : 0.85;
+    const reducedMotion = this.motionPreset === 'reduced';
+    const effectiveGForceMotion = reducedMotion ? 0 : this.gForceMotion;
 
-    // Track impact camera shake trigger
+    // Impact micro-shake (strictly scaled by gForceMotion; 0 in Reduced Motion)
     if (snap.lastImpact && snap.lastImpact.seq !== this.lastImpactSeq) {
       this.lastImpactSeq = snap.lastImpact.seq;
-      this.impactShakeAmp = Math.min(0.06, snap.lastImpact.intensity01 * 0.045) * motionScale;
+      this.impactShakeAmp =
+        Math.min(0.035, snap.lastImpact.intensity01 * 0.03) * effectiveGForceMotion;
       this.impactShakeTime = 0;
     }
-    if (this.impactShakeAmp > 0.0004) {
+    if (this.impactShakeAmp > 0.0003) {
       this.impactShakeTime += dt;
       this.impactShakeAmp *= Math.exp(-dt * 12.0);
     } else {
@@ -308,63 +383,86 @@ class FxRendererController implements IModulusPlugin {
 
     if (preset === 'cockpit') {
       const eye = anchors.cockpitEyeLocal;
-      const headDamp = 1 - Math.exp(-dt * 8.5);
-      // Subtle braking head-nod & cornering head shift, strictly clamped so wheel/dash never block road
-      const targetLongHead = Math.max(-0.045, Math.min(0.04, -snap.longitudinalG * 0.022)) * motionScale;
-      const targetLatHead = Math.max(-0.04, Math.min(0.04, snap.lateralG * 0.018)) * motionScale;
-      const targetLookApex =
-        Math.max(-2.6, Math.min(2.6, snap.commandedSteer * 1.55 + snap.bodySlipAngleRad * 2.2)) *
-        motionScale;
+      const speedKph = snap.speedMs * 3.6;
 
-      this.smoothedLongHeadZ += (targetLongHead - this.smoothedLongHeadZ) * headDamp;
-      this.smoothedLatHeadX += (targetLatHead - this.smoothedLatHeadX) * headDamp;
-      this.smoothedLookApexX += (targetLookApex - this.smoothedLookApexX) * headDamp;
+      // 120 Hz 3-DOF Head-Jolt Spring-Damper (`07_SPEC` §1)
+      const jolt = advanceHeadJoltFrame(
+        this.headJoltState,
+        {
+          lateralG: snap.lateralG,
+          verticalG: snap.verticalG,
+          longitudinalG: snap.longitudinalG,
+          speedKph,
+          isShifting: snap.isShifting,
+          shiftDirection: snap.shiftDirection,
+          shiftDurationS: snap.activeShiftDurationS || 0.18,
+          gForceMotion: effectiveGForceMotion,
+          isMobile: mobile,
+        },
+        dt
+      );
 
       const shakeX = Math.sin(this.impactShakeTime * 68) * this.impactShakeAmp;
       const shakeY = Math.cos(this.impactShakeTime * 82) * this.impactShakeAmp * 0.7;
 
-      // Local (+X Left, +Y Up, +Z Forward) transformed directly by interpolated chassis quaternion
+      // Mobile Cockpit high-eyeline offset (+0.08m Y, +0.10m Z for 62/38 split, `07_SPEC` §4B)
+      const mobileEyeY = mobile ? MOBILE_COCKPIT_EYE_OFFSET_Y : 0;
+      const mobileEyeZ = mobile ? MOBILE_COCKPIT_EYE_OFFSET_Z : 0;
+
+      // Eye-local (+X Left, +Y Up, +Z Forward) transformed by interpolated chassis quaternion
       this.localOffset
-        .set(eye.x + this.smoothedLatHeadX + shakeX, eye.y + shakeY, eye.z + this.smoothedLongHeadZ)
+        .set(
+          eye.x + jolt.offsetX + shakeX,
+          eye.y + mobileEyeY + jolt.offsetY + shakeY,
+          eye.z + mobileEyeZ + jolt.offsetZ
+        )
         .applyQuaternion(this.interpQuat)
         .add(this.interpPos);
       cam.position.copy(this.localOffset);
 
-      // Look down the road with subtle look-into-apex cue and gentle downward sightline over hood
+      // Straight-ahead sightline over hood (NO Look-to-Apex yaw panning — explicitly cut in `07_SPEC` §1)
       this.desiredLook
-        .set(eye.x + this.smoothedLookApexX, eye.y - 0.16, eye.z + 24.0)
+        .set(eye.x, eye.y + mobileEyeY - (mobile ? 0.12 : 0.14), eye.z + mobileEyeZ + 24.0)
         .applyQuaternion(this.interpQuat)
         .add(this.interpPos);
 
-      // Horizon-stabilized up vector (100% locked in Reduced motion; subtle chassis banking in Standard/Dynamic)
-      const horizonLock = this.motionPreset === 'reduced' ? 0.85 : 0.55;
-      cam.up.copy(this.upVec).lerp(THREE.Object3D.DEFAULT_UP, horizonLock).normalize();
-      cam.lookAt(this.desiredLook);
+      // Build base camera orientation looking forward with chassis up, then slerp 60% toward world-up horizon
+      this.camLookMat.lookAt(cam.position, this.desiredLook, this.upVec);
+      this.camBaseQuat.setFromRotationMatrix(this.camLookMat);
 
-      const speedNorm = Math.min(1, snap.speedMs / 55);
-      const fovGain = this.motionPreset === 'reduced' ? 2.5 : this.motionPreset === 'dynamic' ? 10 : 6;
-      const targetFov = 64 + speedNorm * fovGain;
+      this.alignUpQuat.setFromUnitVectors(this.upVec, this.worldUp);
+      this.horizonQuat.multiplyQuaternions(this.alignUpQuat, this.camBaseQuat);
+      this.camBaseQuat.slerp(this.horizonQuat, HEAD_JOLT_HORIZON_LOCK);
+
+      // Apply clamped head pitch (+pitchDeg = nose down) & roll (-rollDeg = left-ear down)
+      // In Three.js camera local space (-Z forward, +X right, +Y up):
+      // Negative rotateX pitches nose down; positive rotateZ rolls left-ear down.
+      this.headRotEuler.set(-jolt.pitchDeg * DEG2RAD, 0, -jolt.rollDeg * DEG2RAD, 'YXZ');
+      this.headRotQuat.setFromEuler(this.headRotEuler);
+      cam.quaternion.multiplyQuaternions(this.camBaseQuat, this.headRotQuat);
+
+      // Strictly +5° max speed FOV (`58°->63°` desktop; `46°->51°` 20:9 mobile)
+      const targetFov = computeCockpitFovDeg(speedKph, cam.aspect, mobile);
       this.smoothedFov += (targetFov - this.smoothedFov) * damp;
       cam.fov = this.smoothedFov;
       cam.updateProjectionMatrix();
     } else if (preset === 'hood') {
-      // Crisp motorsport bonnet-cockpit POV
       const hood = anchors.hoodCamLocal;
       this.localOffset
         .set(hood.x, hood.y, hood.z)
         .applyQuaternion(this.interpQuat)
         .add(this.interpPos);
       this.desiredLook
-        .set(hood.x + snap.commandedSteer * 0.9 * motionScale, hood.y - 0.22, hood.z + 20.0)
+        .set(hood.x, hood.y - 0.18, hood.z + 20.0)
         .applyQuaternion(this.interpQuat)
         .add(this.interpPos);
 
       cam.position.copy(this.localOffset);
-      cam.up.copy(this.upVec).lerp(THREE.Object3D.DEFAULT_UP, 0.55).normalize();
+      cam.up.copy(this.upVec).lerp(this.worldUp, HEAD_JOLT_HORIZON_LOCK).normalize();
       cam.lookAt(this.desiredLook);
 
       const speedNorm = Math.min(1, snap.speedMs / 65);
-      const targetFov = 62 + speedNorm * (3 + 7 * motionScale);
+      const targetFov = 58 + speedNorm * 5;
       this.smoothedFov += (targetFov - this.smoothedFov) * damp;
       cam.fov = this.smoothedFov;
       cam.updateProjectionMatrix();
@@ -382,32 +480,35 @@ class FxRendererController implements IModulusPlugin {
       cam.up.set(0, 1, 0);
       cam.lookAt(this.interpPos.x, this.interpPos.y + 0.65, this.interpPos.z);
 
-      this.smoothedFov += (56 - this.smoothedFov) * damp;
+      this.smoothedFov += (54 - this.smoothedFov) * damp;
       cam.fov = this.smoothedFov;
       cam.updateProjectionMatrix();
     } else {
-      // Dynamic Chase Camera with speed-based FOV & motion-scaled G-force swing/lean
-      const speedNorm = Math.min(1, state.speedKph / 260);
-      const longPull = Math.max(-0.45, Math.min(0.65, state.longitudinalG * 0.35)) * motionScale;
-      const latSwing = Math.max(-0.85, Math.min(0.85, state.lateralG * 0.42)) * motionScale;
-
-      const followDist = 5.9 + speedNorm * 0.75 + longPull;
-      const followHeight = 2.28 + speedNorm * 0.22;
+      // === LOCKED CHASE CAM (`06_SPEC` §1) ===
+      const chase = computeChaseCameraParams(state.speedKph, cam.aspect, reducedMotion);
+      const motionScale = reducedMotion ? 0 : effectiveGForceMotion;
+      const latSwing = Math.max(-0.45, Math.min(0.45, state.lateralG * 0.24)) * motionScale;
 
       // Flatten forward direction gently so crests & banking feel smooth
       const flatFwdX = this.forwardVec.x;
-      const flatFwdY = this.forwardVec.y * 0.35;
+      const flatFwdY = this.forwardVec.y * 0.30;
       const flatFwdZ = this.forwardVec.z;
       const flatLen = Math.hypot(flatFwdX, flatFwdY, flatFwdZ) || 1;
 
+      // High-speed micro-shake >110 km/h (amp = 0.004 * speedNorm^2, disabled in Reduced Motion)
+      const microShakeX =
+        chase.microShakeAmpM * (Math.sin(this.elapsedSec * 53) + 0.4 * Math.sin(this.elapsedSec * 89));
+      const microShakeY =
+        chase.microShakeAmpM * (Math.cos(this.elapsedSec * 61) + 0.4 * Math.sin(this.elapsedSec * 97));
+
       this.desiredPos.set(
-        this.interpPos.x - (flatFwdX / flatLen) * followDist + this.rightVec.x * latSwing,
-        this.interpPos.y - (flatFwdY / flatLen) * followDist + followHeight,
-        this.interpPos.z - (flatFwdZ / flatLen) * followDist + this.rightVec.z * latSwing
+        this.interpPos.x - (flatFwdX / flatLen) * chase.followDist + this.rightVec.x * (latSwing + microShakeX),
+        this.interpPos.y - (flatFwdY / flatLen) * chase.followDist + chase.followHeight + microShakeY,
+        this.interpPos.z - (flatFwdZ / flatLen) * chase.followDist + this.rightVec.z * (latSwing + microShakeX)
       );
       this.desiredLook.set(
         this.interpPos.x + this.forwardVec.x * 4.2,
-        this.interpPos.y + 0.92 + this.forwardVec.y * 1.4,
+        this.interpPos.y + chase.lookOffsetY,
         this.interpPos.z + this.forwardVec.z * 4.2
       );
 
@@ -416,41 +517,22 @@ class FxRendererController implements IModulusPlugin {
         this.chaseLookAt.copy(this.desiredLook);
         this.chaseInitialized = true;
       } else {
-        const posAlpha = 1 - Math.exp(-dt * 11.5);
+        const posAlpha = 1 - Math.exp(-dt * 12.0);
         const lookAlpha = 1 - Math.exp(-dt * 16.0);
         this.chaseCamPos.lerp(this.desiredPos, posAlpha);
         this.chaseLookAt.lerp(this.desiredLook, lookAlpha);
       }
 
       cam.position.copy(this.chaseCamPos);
-      // Subtle horizon roll into lateral cornering G (zero in reduced motion)
-      const rollLean = Math.max(-0.045, Math.min(0.045, state.lateralG * 0.022)) * motionScale;
-      cam.up.set(
-        this.rightVec.x * rollLean,
-        1.0,
-        this.rightVec.z * rollLean
-      ).normalize();
+      const rollLean = Math.max(-0.035, Math.min(0.035, state.lateralG * 0.018)) * motionScale;
+      cam.up
+        .set(this.rightVec.x * rollLean, 1.0, this.rightVec.z * rollLean)
+        .normalize();
       cam.lookAt(this.chaseLookAt);
 
-      const targetFov = 58 + speedNorm * (4 + 10 * motionScale);
-      this.smoothedFov += (targetFov - this.smoothedFov) * (1 - Math.exp(-dt * 6.0));
+      this.smoothedFov += (chase.vFovDeg - this.smoothedFov) * (1 - Math.exp(-dt * 7.5));
       cam.fov = this.smoothedFov;
       cam.updateProjectionMatrix();
-    }
-
-    if (snap.gear > 0 && this.lastForwardGear > 0 && snap.gear !== this.lastForwardGear) {
-      this.shiftKick = Math.sign(snap.gear - this.lastForwardGear);
-      this.shiftAge = 0;
-    }
-    this.lastForwardGear = Math.max(0, snap.gear);
-    if (this.shiftKick !== 0) {
-      this.shiftAge += dt;
-      const age = Math.min(1, this.shiftAge / 0.19);
-      const kick = this.shiftKick * Math.sin(age * Math.PI * 2.25) * (1 - age) ** 2 * motionScale;
-      cam.translateZ(kick * 0.055);
-      cam.translateY(Math.abs(kick) * 0.016);
-      cam.rotateX(kick * 0.018);
-      if (age === 1) this.shiftKick = 0;
     }
 
     // Update car-following directional sun shadow frustum & camera-centered sky dome

@@ -2,8 +2,8 @@
 
 :root {
   color-scheme: dark;
-  --safe-top: max(env(safe-area-inset-top, 0px), 20px);
-  --safe-bottom: max(env(safe-area-inset-bottom, 0px), 12px);
+  --safe-top: max(env(safe-area-inset-top, 0px), 12px);
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), 8px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
 }
@@ -30,6 +30,17 @@ canvas.modulus-webgl-canvas {
   overscroll-behavior: none;
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* Portrait Rotate Gate: strictly hidden in landscape so it never overlaps landscape HUD */
+.modulus-portrait-gate {
+  display: none;
+}
+
+@media (orientation: portrait) and (max-width: 900px) {
+  .modulus-portrait-gate {
+    display: flex;
+  }
 }
 
 /* Custom Dark Telemetry Scrollbars */

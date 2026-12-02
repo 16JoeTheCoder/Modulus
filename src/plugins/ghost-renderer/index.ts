@@ -531,7 +531,7 @@ class GhostRendererController implements IModulusPlugin {
       physicsVersion: CURRENT_PHYSICS_VERSION,
       rulesetVersion: CURRENT_RULESET_VERSION,
       balanceVersionId: cfg.version_id,
-      weatherKey: 'clear_dry',
+      weatherKey: 'dry',
       assistPreset: snap.assistPreset,
       transmissionMode: snap.transmissionMode,
     };

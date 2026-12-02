@@ -318,7 +318,7 @@ publicAndGarageRoutes.get('/laps', async (c) => {
       balanceVersionId: row.balance_version_id,
       physicsVersion: row.physics_version || 'phys-1.0.0',
       rulesetVersion: row.ruleset_version || 'rules-1.0.0',
-      weatherKey: row.weather_key || 'clear_dry',
+      weatherKey: row.weather_key || 'dry',
       assistPreset: row.assist_preset || 'legacy',
       transmissionMode: row.transmission_mode || 'manual',
       sessionMode: row.session_mode || 'time_trial',

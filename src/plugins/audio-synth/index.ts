@@ -60,6 +60,7 @@ class AudioSynthController implements IModulusPlugin {
   private boundUnlock: () => void;
   private boundSettings: () => void;
   private boundVisibility: () => void;
+  private boundStateChange: () => void;
 
   constructor() {
     this.boundUnlock = () => this.ensureAudioUnlocked();
@@ -68,8 +69,18 @@ class AudioSynthController implements IModulusPlugin {
       this.applyVolumes();
     };
     this.boundVisibility = () => {
-      if (typeof document !== 'undefined' && document.hidden && this.masterGain && this.audioCtx) {
-        this.masterGain.gain.setTargetAtTime(0, this.audioCtx.currentTime, 0.03);
+      if (typeof document === 'undefined') return;
+      if (document.hidden) {
+        this.suspendAudio();
+      } else if (this.ctx?.getVisualMode() === 'track' && !this.ctx.isSimulationPaused()) {
+        this.resumeAudioIfAllowed();
+      }
+    };
+    this.boundStateChange = () => {
+      if (!this.audioCtx) return;
+      const state = this.audioCtx.state as string;
+      if (state === 'interrupted') {
+        this.suspendAudio();
       }
     };
   }
@@ -89,8 +100,15 @@ class AudioSynthController implements IModulusPlugin {
       ctx.events.on('mode:changed', ({ mode }) => {
         if (mode === 'track') {
           this.ensureAudioUnlocked();
-        } else if (this.masterGain && this.audioCtx) {
-          this.masterGain.gain.setTargetAtTime(0, this.audioCtx.currentTime, 0.06);
+        } else {
+          this.suspendAudio();
+        }
+      }),
+      ctx.events.on('sim:paused', ({ paused }) => {
+        if (paused) {
+          this.suspendAudio();
+        } else if (this.ctx?.getVisualMode() === 'track') {
+          this.resumeAudioIfAllowed();
         }
       }),
       ctx.events.on('vehicle:reset', () => {
@@ -101,8 +119,39 @@ class AudioSynthController implements IModulusPlugin {
     );
   }
 
+  private suspendAudio(): void {
+    if (!this.audioCtx) return;
+    if (this.masterGain) {
+      this.masterGain.gain.setTargetAtTime(0, this.audioCtx.currentTime, 0.03);
+    }
+    if (this.audioCtx.state === 'running') {
+      void this.audioCtx.suspend().catch(() => undefined);
+    }
+  }
+
+  private resumeAudioIfAllowed(): void {
+    if (!this.audioCtx || !this.ctx) return;
+    if (this.ctx.getVisualMode() !== 'track') return;
+    if (this.ctx.isSimulationPaused()) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const state = this.audioCtx.state as string;
+    if (state === 'suspended' || state === 'interrupted') {
+      void this.audioCtx.resume().catch(() => undefined);
+    }
+  }
+
   private ensureAudioUnlocked(): void {
     if (typeof window === 'undefined') return;
+    // Do not spin up or wake AudioContext while idle in Lab/Showroom or background tab
+    if (this.ctx && this.ctx.getVisualMode() !== 'track') {
+      this.suspendAudio();
+      return;
+    }
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.suspendAudio();
+      return;
+    }
+
     const AudioCtor =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -112,9 +161,11 @@ class AudioSynthController implements IModulusPlugin {
       if (!this.audioCtx) {
         const ac = new AudioCtor();
         this.audioCtx = ac;
+        ac.addEventListener('statechange', this.boundStateChange);
         this.buildAudioGraph(ac);
       }
-      if (this.audioCtx.state === 'suspended') {
+      const state = this.audioCtx.state as string;
+      if (state === 'suspended' || state === 'interrupted') {
         void this.audioCtx.resume().catch(() => undefined);
       }
     } catch {
@@ -433,6 +484,7 @@ class AudioSynthController implements IModulusPlugin {
     }
 
     if (this.audioCtx) {
+      this.audioCtx.removeEventListener('statechange', this.boundStateChange);
       void this.audioCtx.close().catch(() => undefined);
       this.audioCtx = null;
     }

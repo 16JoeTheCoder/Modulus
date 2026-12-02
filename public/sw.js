@@ -1,7 +1,8 @@
-/* MODULUS Service Worker — Production-Safe Static & WASM Offline Cache */
-const CACHE_NAME = 'modulus-static-v1';
+/* MODULUS Service Worker — Build-Time Hashed Assets & Rapier WASM Offline Precache */
+const CACHE_NAME = '/*__MODULUS_CACHE_NAME__*/modulus-static-v2';
 const CORE_ASSETS = [
   '/',
+  '/index.html',
   '/manifest.json',
   '/assets/logo.svg',
   '/assets/favicon-32x32.png',
@@ -9,12 +10,28 @@ const CORE_ASSETS = [
   '/assets/icon-192x192.png',
   '/assets/icon-512x512.png',
 ];
+const BUILD_PRECACHE_ASSETS = /*__MODULUS_PRECACHE_MANIFEST__*/[];
+const PRECACHE_URLS = Array.from(new Set([...CORE_ASSETS, ...BUILD_PRECACHE_ASSETS]));
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(CORE_ASSETS))
+      .then(async (cache) => {
+        await Promise.allSettled(
+          PRECACHE_URLS.map(async (url) => {
+            try {
+              const req = new Request(url, { cache: 'reload' });
+              const res = await fetch(req);
+              if (res && res.ok) {
+                await cache.put(url, res);
+              }
+            } catch {
+              // Ignore optional asset failures during dev/offline install
+            }
+          })
+        );
+      })
       .then(() => self.skipWaiting())
   );
 });
@@ -57,20 +74,25 @@ self.addEventListener('fetch', (event) => {
         .then((response) => {
           if (response && response.ok && request.mode === 'navigate') {
             const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put(request, copy.clone());
+              cache.put('/', copy);
+            });
           }
           return response;
         })
         .catch(async () => {
           const cached = await caches.match(request);
           if (cached) return cached;
-          return caches.match('/');
+          const rootCached = await caches.match('/');
+          if (rootCached) return rootCached;
+          return caches.match('/index.html');
         })
     );
     return;
   }
 
-  // Cache-first with background revalidation for static assets, JS/CSS bundles, and Rapier3D WASM
+  // Cache-first with background revalidation for static assets, Vite JS/CSS chunks, and Rapier3D WASM
   const isCacheableStatic =
     url.pathname.startsWith('/assets/') ||
     url.pathname.endsWith('.wasm') ||

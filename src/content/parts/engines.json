@@ -4,7 +4,7 @@
     "module": "engine",
     "subCategory": "block",
     "name": "Cast Iron Closed-Deck Block",
-    "description": "Heavy-duty iron casting capable of surviving extreme turbo boost on a budget.",
+    "description": "Heavy-duty iron casting capable of surviving extreme turbo boost and diesel compression.",
     "price": 0,
     "starterUnlocked": true,
     "specKey": "Cast Iron",
@@ -16,7 +16,7 @@
     "subCategory": "block",
     "name": "Forged Aluminum Alloy Block",
     "description": "Balanced motorsport block cutting 28 kg from the nose with crisp heat dissipation.",
-    "price": 6500,
+    "price": 0,
     "starterUnlocked": true,
     "specKey": "Aluminum Alloy",
     "modifiers": { "massKg": 127, "maxSafeTempC": 116, "heatGenerationMultiplier": 1.0 }
@@ -27,8 +27,8 @@
     "subCategory": "block",
     "name": "Billet Magnesium Race Block",
     "description": "Featherweight CNC billet block (-48 kg vs iron), sensitive to sustained overheating.",
-    "price": 16500,
-    "starterUnlocked": false,
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "Billet Magnesium",
     "modifiers": { "massKg": 107, "maxSafeTempC": 108, "heatGenerationMultiplier": 1.12 }
   },
@@ -48,11 +48,11 @@
     "module": "engine",
     "subCategory": "aspiration",
     "name": "Ball-Bearing Single Turbocharger",
-    "description": "Massive top-end surge with classic spool threshold and intercooler mass.",
-    "price": 7500,
+    "description": "Strong midrange & top-end surge with classic spool threshold and intercooler mass.",
+    "price": 0,
     "starterUnlocked": true,
     "specKey": "Single Turbo",
-    "modifiers": { "massKg": 24, "powerMultiplier": 1.38, "heatGenerationMultiplier": 1.32 }
+    "modifiers": { "massKg": 24, "powerMultiplier": 1.04, "heatGenerationMultiplier": 1.24 }
   },
   {
     "id": "eng_asp_twin_turbo",
@@ -60,10 +60,10 @@
     "subCategory": "aspiration",
     "name": "Sequential Twin-Turbo Kit",
     "description": "Broad boost curve and violent midrange torque at higher weight and heat load.",
-    "price": 12500,
-    "starterUnlocked": false,
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "Twin-Turbo",
-    "modifiers": { "massKg": 34, "powerMultiplier": 1.46, "heatGenerationMultiplier": 1.40 }
+    "modifiers": { "massKg": 34, "powerMultiplier": 1.08, "heatGenerationMultiplier": 1.32 }
   },
   {
     "id": "eng_asp_supercharger",
@@ -71,10 +71,10 @@
     "subCategory": "aspiration",
     "name": "Twin-Screw Roots Supercharger",
     "description": "Instant belt-driven boost from idle with minor high-RPM parasitic drag.",
-    "price": 8800,
-    "starterUnlocked": false,
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "Supercharger",
-    "modifiers": { "massKg": 29, "powerMultiplier": 1.28, "heatGenerationMultiplier": 1.22 }
+    "modifiers": { "massKg": 29, "powerMultiplier": 1.03, "heatGenerationMultiplier": 1.18 }
   },
   {
     "id": "eng_exh_steel",
@@ -93,7 +93,7 @@
     "subCategory": "exhaust",
     "name": "304 Stainless Equal-Length Header",
     "description": "Improved scavenging (+2% power) and 5 kg rear overhang reduction.",
-    "price": 2400,
+    "price": 0,
     "starterUnlocked": true,
     "specKey": "Stainless",
     "modifiers": { "massKg": 21, "powerMultiplier": 1.02 }
@@ -104,8 +104,8 @@
     "subCategory": "exhaust",
     "name": "Thin-Wall Titanium Race Pipe",
     "description": "Slashes 15 kg off the rear overhang and unlocks +4.5% top-end flow.",
-    "price": 6800,
-    "starterUnlocked": false,
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "Titanium",
     "modifiers": { "massKg": 11, "powerMultiplier": 1.045 }
   },
@@ -115,8 +115,8 @@
     "subCategory": "exhaust",
     "name": "F1-Spec Hydroformed Inconel",
     "description": "Zero thermal fatigue under extreme turbo EGTs (+6% power, ultra-light).",
-    "price": 11500,
-    "starterUnlocked": false,
+    "price": 0,
+    "starterUnlocked": true,
     "specKey": "Inconel",
     "modifiers": { "massKg": 9, "powerMultiplier": 1.06, "heatGenerationMultiplier": 0.94 }
   }

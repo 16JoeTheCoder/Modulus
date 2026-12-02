@@ -80,7 +80,18 @@ export class GhostRecorder {
       return false;
     }
 
-    this.config = config;
+    const normalizedWeatherKey =
+      !config.ruleset.weatherKey || config.ruleset.weatherKey === 'clear_dry'
+        ? 'dry'
+        : config.ruleset.weatherKey;
+
+    this.config = {
+      ...config,
+      ruleset: {
+        ...config.ruleset,
+        weatherKey: normalizedWeatherKey,
+      },
+    };
     this.strideTicks = Math.max(1, Math.floor(config.poseSampleStrideTicks ?? DEFAULT_GHOST_SAMPLE_STRIDE_TICKS));
     this.active = true;
     this.contaminated = false;
@@ -199,8 +210,17 @@ export class GhostRecorder {
           replayId,
           sessionMode: 'time_trial',
           track: { ...config.track },
-          ruleset: { ...config.ruleset },
-          buildMeta: { ...config.buildMeta },
+          ruleset: {
+            ...config.ruleset,
+            weatherKey:
+              !config.ruleset.weatherKey || config.ruleset.weatherKey === 'clear_dry'
+                ? 'dry'
+                : config.ruleset.weatherKey,
+          },
+          buildMeta: {
+            ...config.buildMeta,
+            buildClass: config.buildMeta.buildClass ?? event.buildClass,
+          },
           driverDisplayName: config.driverDisplayName,
           recordedAtIso: new Date().toISOString(),
           lapNumber: event.lapNumber,

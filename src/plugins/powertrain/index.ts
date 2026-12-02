@@ -1,5 +1,8 @@
 import {
   DEFAULT_BALANCE_CONFIG,
+  getGearboxShiftDurationSeconds,
+  normalizeGearboxFamily,
+  type EngineLayout,
   type ICompiledVehicle,
   type IDynoPoint,
   type IEngineContext,
@@ -7,39 +10,45 @@ import {
   type IInputState,
   type IModulusPlugin,
   type IVehicleRuntimeState,
+  type PropulsionType,
   type WheelIndex,
 } from '../../core/types';
+import { syncDamageBandAndCookedState } from '../physics-rapier/damageModel';
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
 }
 
-interface DynoSample {
+export interface DynoSample {
   torqueNm: number;
   boostBar: number;
 }
 
-function sampleDynoCurve(curve: IDynoPoint[], rpm: number): DynoSample {
+/**
+ * Shared dyno curve linear interpolator used by both 120Hz PowertrainPlugin and <2ms 1D Micro-Bench.
+ */
+export function sampleDynoCurve(curve: IDynoPoint[], rpm: number, out?: DynoSample): DynoSample {
+  const res = out ?? { torqueNm: 180, boostBar: 0 };
   const len = curve.length;
   if (len === 0) {
-    return { torqueNm: 180, boostBar: 0 };
+    res.torqueNm = 180;
+    res.boostBar = 0;
+    return res;
   }
   if (rpm <= curve[0].rpm) {
     const p0 = curve[0];
     const ratio = clamp(rpm / Math.max(1, p0.rpm), 0.35, 1.0);
-    return {
-      torqueNm: p0.torqueNm * (0.62 + 0.38 * ratio),
-      boostBar: p0.boostBar * ratio,
-    };
+    res.torqueNm = p0.torqueNm * (0.62 + 0.38 * ratio);
+    res.boostBar = p0.boostBar * ratio;
+    return res;
   }
   const last = curve[len - 1];
   if (rpm >= last.rpm) {
     const over = rpm - last.rpm;
     const taper = Math.max(0.1, 1 - over / 600);
-    return {
-      torqueNm: last.torqueNm * taper,
-      boostBar: last.boostBar,
-    };
+    res.torqueNm = last.torqueNm * taper;
+    res.boostBar = last.boostBar;
+    return res;
   }
 
   const estIdx = Math.floor((rpm - curve[0].rpm) / 250);
@@ -52,10 +61,102 @@ function sampleDynoCurve(curve: IDynoPoint[], rpm: number): DynoSample {
   const span = Math.max(1, b.rpm - a.rpm);
   const t = clamp((rpm - a.rpm) / span, 0, 1);
 
+  res.torqueNm = a.torqueNm + (b.torqueNm - a.torqueNm) * t;
+  res.boostBar = a.boostBar + (b.boostBar - a.boostBar) * t;
+  return res;
+}
+
+/**
+ * Ratio-based auto-shift band computation off `(idleRpm, redlineRpm)` (03_SPEC §2):
+ * - Diesels shift cleanly inside `[3500, 4200]` RPM rather than hanging past peak torque.
+ * - Gasoline / 48V Mild Hybrid shift smoothly near `redlineRpm` with ratio-scaled downshift bands.
+ */
+export function computeAutoShiftThresholds(
+  idleRpm: number,
+  redlineRpm: number,
+  revLimiterRpm: number,
+  propulsion: PropulsionType,
+  engineLayout?: EngineLayout
+): {
+  upshiftRpm: number;
+  downshiftCeilingRpm: number;
+  lowBandFracAccel: number;
+  lowBandFracCruise: number;
+  lowBandFracBrake: number;
+} {
+  const isDiesel = propulsion === 'diesel' || engineLayout === 'I4 Diesel';
+  const span = Math.max(1200, redlineRpm - idleRpm);
+
+  if (isDiesel) {
+    const rawUp = idleRpm + span * 0.90;
+    const maxSafeUp = Math.min(4200, revLimiterRpm - 140);
+    const upshiftRpm = clamp(rawUp, Math.min(3500, maxSafeUp), maxSafeUp);
+    return {
+      upshiftRpm,
+      downshiftCeilingRpm: idleRpm + span * 0.72,
+      lowBandFracAccel: 0.26,
+      lowBandFracCruise: 0.34,
+      lowBandFracBrake: 0.46,
+    };
+  }
+
+  const upshiftRpm = Math.min(revLimiterRpm - 160, idleRpm + span * 0.99);
   return {
-    torqueNm: a.torqueNm + (b.torqueNm - a.torqueNm) * t,
-    boostBar: a.boostBar + (b.boostBar - a.boostBar) * t,
+    upshiftRpm,
+    downshiftCeilingRpm: idleRpm + span * 0.75,
+    lowBandFracAccel: 0.24,
+    lowBandFracCruise: 0.32,
+    lowBandFracBrake: 0.44,
   };
+}
+
+/**
+ * Shared engine internal friction / engine-braking torque (N·m, <= 0).
+ */
+export function computeEngineFrictionTorqueNm(
+  engineRpm: number,
+  idleRpm: number,
+  revLimiterRpm: number,
+  displacementL: number,
+  effectiveThrottle: number
+): number {
+  const rpmFrac = clamp(
+    (engineRpm - idleRpm) / Math.max(500, revLimiterRpm - idleRpm),
+    0,
+    1.2
+  );
+  const engineBrakeScale = 16 + displacementL * 13;
+  const closedThrottleFrac = 1 - effectiveThrottle * 0.85;
+  return -engineBrakeScale * (0.18 + 0.82 * rpmFrac) * closedThrottleFrac;
+}
+
+/**
+ * Smooth 48V Mild Hybrid ISG regen taper before rear wheel lockup (03_SPEC §2):
+ * `regenScale = clamp((rearSlipRatio + 0.08) / 0.04, 0, 1)` — ABS/EBD-coupled, zero 60Hz chatter.
+ */
+export function computeIsgRegenScale(rearSlipRatio: number): number {
+  return clamp((rearSlipRatio + 0.08) / 0.04, 0, 1);
+}
+
+/**
+ * Computes 48V Mild Hybrid ISG torque-fill assist (N·m at flywheel, torque-fill ONLY — never EV drive).
+ */
+export function computeIsgTorqueFillNm(
+  vehicle: Pick<ICompiledVehicle, 'propulsion' | 'isgTorqueNm' | 'isgPowerKw' | 'idleRpm' | 'redlineRpm'>,
+  engineRpm: number,
+  effectiveThrottle: number
+): number {
+  const maxIsgTorque = vehicle.isgTorqueNm ?? 0;
+  const maxIsgKw = vehicle.isgPowerKw ?? 0;
+  if (vehicle.propulsion !== 'mild_hybrid_48v' || maxIsgTorque <= 0 || maxIsgKw <= 0 || effectiveThrottle <= 0.05) {
+    return 0;
+  }
+  const omega = Math.max(80, (engineRpm * 2 * Math.PI) / 60);
+  const rpmSpan = Math.max(1500, vehicle.redlineRpm - vehicle.idleRpm);
+  // Strong low-RPM torque-fill tapering off cleanly toward redline
+  const fillFrac = clamp(1 - ((engineRpm - vehicle.idleRpm) / (rpmSpan * 0.88)) * 0.85, 0.15, 1.0);
+  const powerCapNm = (maxIsgKw * 1000) / omega;
+  return Math.min(maxIsgTorque * fillFrac, powerCapNm) * effectiveThrottle;
 }
 
 function distributeAxleDifferential(
@@ -107,7 +208,7 @@ function distributeAxleDifferential(
 
 export class PowertrainPlugin implements IModulusPlugin {
   public readonly id = 'powertrain';
-  public readonly version = '2.0.0';
+  public readonly version = '2.1.0';
   public readonly priority = 40;
 
   private ctx: IEngineContext | null = null;
@@ -141,6 +242,18 @@ export class PowertrainPlugin implements IModulusPlugin {
     this.pendingTargetGear = null;
     this.revLimiterCutTimerS = 0;
     this.autoShiftCooldownS = 0;
+    const state = this.ctx?.getRuntimeState();
+    const vehicle = this.vehicle ?? this.ctx?.getCompiledVehicle();
+    if (state) {
+      state.isShifting = false;
+      state.shiftTimerS = 0;
+      state.shiftProgress01 = 0;
+      state.shiftDirection = 0;
+      state.clutchEngagement = 1;
+      state.activeShiftDurationS = vehicle
+        ? getGearboxShiftDurationSeconds(vehicle.build.drivetrain.gearboxType)
+        : 0.180;
+    }
   }
 
   public onPhysicsStep(dt: number, state: IVehicleRuntimeState, input: IInputState): void {
@@ -148,6 +261,30 @@ export class PowertrainPlugin implements IModulusPlugin {
     if (!vehicle) return;
 
     const { build } = vehicle;
+    const gearboxFamily = vehicle.gearboxFamily ?? normalizeGearboxFamily(build.drivetrain.gearboxType);
+    const lockedShiftDurationS = getGearboxShiftDurationSeconds(gearboxFamily);
+    state.activeShiftDurationS = lockedShiftDurationS;
+
+    // Sync gapless damage/COOKED state first so terminal DNF kills powertrain cleanly
+    syncDamageBandAndCookedState(state, vehicle, this.ctx?.events);
+    if (state.isCooked) {
+      state.gear = 0;
+      state.isShifting = false;
+      state.shiftTimerS = 0;
+      state.shiftProgress01 = 0;
+      state.shiftDirection = 0;
+      state.clutchEngagement = 0;
+      state.engineTorqueNm = 0;
+      state.enginePowerHp = 0;
+      state.engineLoad = 0;
+      state.turboBoostBar = 0;
+      state.engineRpm = Math.max(0, state.engineRpm - 1800 * dt);
+      for (let i = 0; i < 4; i++) {
+        state.wheels[i].driveTorqueNm = 0;
+      }
+      return;
+    }
+
     const gearRatios = build.drivetrain.gearRatios;
     const maxGear = gearRatios.length;
     const finalDrive = build.drivetrain.finalDriveRatio;
@@ -180,22 +317,20 @@ export class PowertrainPlugin implements IModulusPlugin {
       this.autoShiftCooldownS = Math.max(0, this.autoShiftCooldownS - dt);
     }
 
+    // Identical torque-cut shift duration for Manual AND Auto (07_SPEC §2 Auto-Trans Parity Rule)
     const startShift = (nextGear: number, isManual: boolean) => {
       const clampedGear = clamp(nextGear, -1, maxGear);
       if (clampedGear === state.gear) return;
       this.pendingTargetGear = clampedGear;
       state.isShifting = true;
       state.shiftDirection = clampedGear > state.gear ? 1 : -1;
-      state.shiftTimerS = Math.max(0.02, vehicle.shiftDurationSeconds);
+      state.activeShiftDurationS = lockedShiftDurationS;
+      state.shiftTimerS = lockedShiftDurationS;
+      state.shiftProgress01 = 0;
       this.autoShiftCooldownS = isManual ? 1.25 : 0.4;
     };
 
     // 2. Deterministic Standstill Reverse-on-Fresh-Press State Machine
-    //    - W accelerates forward. S brakes while moving.
-    //    - Holding S through a stop enters `stopped_brake_held` and keeps car stopped in 1st gear.
-    //    - Releasing S at standstill enters `reverse_ready`.
-    //    - A fresh press of S from `reverse_ready` shifts cleanly into Reverse (`gear = -1`).
-    //    - While in Reverse, S drives backward; W brakes to a stop and shifts back to 1st gear.
     const vFwd = state.localVelocity.z;
     const atStandstill = Math.abs(vFwd) <= 0.35;
 
@@ -234,20 +369,28 @@ export class PowertrainPlugin implements IModulusPlugin {
       state.reverseState = state.gear === -1 ? 'reverse' : 'forward';
     }
 
-    // 3. Shift state machine & gear selection (Manual + Auto Transmission)
+    // 3. Shift state machine & gear selection (Manual + Auto Transmission Parity)
     if (state.isShifting) {
       state.shiftTimerS -= dt;
       if (state.shiftTimerS <= 0) {
         state.isShifting = false;
         state.shiftTimerS = 0;
+        state.shiftProgress01 = 0;
         if (this.pendingTargetGear !== null) {
           state.gear = this.pendingTargetGear;
           this.pendingTargetGear = null;
         }
         state.shiftDirection = 0;
+      } else {
+        state.shiftProgress01 = clamp(
+          1 - state.shiftTimerS / Math.max(0.01, state.activeShiftDurationS),
+          0,
+          1
+        );
       }
     } else {
       state.shiftDirection = 0;
+      state.shiftProgress01 = 0;
       if (input.gearUp) {
         if (state.gear < maxGear) {
           const next = state.gear === -1 ? 1 : state.gear + 1;
@@ -255,7 +398,6 @@ export class PowertrainPlugin implements IModulusPlugin {
           startShift(next, true);
         }
       } else if (input.gearDown) {
-        // Downshifts carry ZERO damage penalty per rebuild plan
         if (state.gear > -1) {
           if (state.gear === 1 && vFwd > 2.5) {
             // Prevent accidental reverse engagement at forward road speed
@@ -272,23 +414,34 @@ export class PowertrainPlugin implements IModulusPlugin {
         if (state.gear === 0 && input.throttle > 0.2) {
           startShift(1, false);
         } else if (state.gear >= 1) {
-          const upshiftRpm = Math.min(vehicle.revLimiterRpm - 180, vehicle.redlineRpm + 80);
+          const thresholds = computeAutoShiftThresholds(
+            vehicle.idleRpm,
+            vehicle.redlineRpm,
+            vehicle.revLimiterRpm,
+            vehicle.propulsion,
+            build.engine.layout
+          );
           const hitLimiterEmergency = state.engineRpm >= vehicle.revLimiterRpm - 60;
           if (
             state.gear < maxGear &&
             input.throttle > 0.25 &&
             groundedDrivenCount > 0 &&
-            ((state.engineRpm >= upshiftRpm && maxDrivenSlip < 0.32) || hitLimiterEmergency)
+            ((state.engineRpm >= thresholds.upshiftRpm && maxDrivenSlip < 0.32) || hitLimiterEmergency)
           ) {
             startShift(state.gear + 1, false);
           } else if (state.gear > 1) {
             const lowerRatio = gearRatios[state.gear - 2] * finalDrive;
             const projectedRpm = Math.abs(avgDrivenOmega * lowerRatio * 60) / (2 * Math.PI);
-            const downshiftCeiling = vehicle.redlineRpm * 0.74;
-            const bandFrac = input.brake > 0.2 ? 0.44 : input.throttle > 0.7 ? 0.24 : 0.32;
-            const lowBandRpm = vehicle.idleRpm + (vehicle.redlineRpm - vehicle.idleRpm) * bandFrac;
+            const bandFrac =
+              input.brake > 0.2
+                ? thresholds.lowBandFracBrake
+                : input.throttle > 0.7
+                  ? thresholds.lowBandFracAccel
+                  : thresholds.lowBandFracCruise;
+            const lowBandRpm =
+              vehicle.idleRpm + Math.max(1200, vehicle.redlineRpm - vehicle.idleRpm) * bandFrac;
 
-            if (state.engineRpm < lowBandRpm && projectedRpm < downshiftCeiling) {
+            if (state.engineRpm < lowBandRpm && projectedRpm < thresholds.downshiftCeilingRpm) {
               startShift(state.gear - 1, false);
             }
           }
@@ -308,7 +461,6 @@ export class PowertrainPlugin implements IModulusPlugin {
     const dyno = sampleDynoCurve(vehicle.dynoCurve, state.engineRpm);
     const aspiration = build.engine.aspiration;
 
-    // In reverse gear, S (input.brake) drives reverse throttle (capped gently for predictable low-speed reversing)
     const isReversing = state.gear === -1 && state.reverseState === 'reverse';
     const rawDriveCmd = isReversing
       ? clamp(input.brake, 0, 1) * (Math.abs(vFwd) > 7.5 ? 0.12 : 0.78)
@@ -333,7 +485,7 @@ export class PowertrainPlugin implements IModulusPlugin {
     } else {
       const baseSpoolRate = aspiration === 'Twin-Turbo' ? 5.8 : 3.8;
       const spoolUpRate = baseSpoolRate / turboLagMult;
-      const isFlatShift = state.isShifting && vehicle.shiftDurationSeconds <= 0.08;
+      const isFlatShift = state.isShifting && lockedShiftDurationS <= 0.095;
       const spoolDownRate = isFlatShift ? 1.8 : 6.2;
 
       const targetBoost =
@@ -346,7 +498,7 @@ export class PowertrainPlugin implements IModulusPlugin {
       state.turboBoostBar = clamp(state.turboBoostBar, 0, vehicle.maxBoostBar);
     }
 
-    // 5. Engine Torque Calculation (soft rev limiter, limp mode, driveline damage)
+    // 5. Engine Torque Calculation (soft rev limiter, 48V ISG torque-fill, limp mode, driveline damage)
     const dynoBoostMult = 1 + dyno.boostBar * boostGain;
     const liveBoostMult = 1 + state.turboBoostBar * boostGain;
     const dynamicWotTorqueNm = dyno.torqueNm * (liveBoostMult / Math.max(0.5, dynoBoostMult));
@@ -364,26 +516,28 @@ export class PowertrainPlugin implements IModulusPlugin {
     let tcScale = 1.0;
     const tractionAssist = this.balanceConfig.physics_bias.traction_assist;
     if (tractionAssist > 0 && !state.aiEnabled && state.assistPreset !== 'pro' && state.gear >= 1 && effectiveThrottle > 0.15) {
-      const isDrift = this.ctx?.getSessionMode?.() === 'drift';
       const beginner = state.assistPreset === 'beginner';
-      const tcThresh = (beginner ? 0.30 : 0.44) - tractionAssist * 0.15 + (isDrift ? 0.16 : 0);
+      const tcThresh = (beginner ? 0.30 : 0.44) - tractionAssist * 0.15;
       if (maxDrivenSlip > tcThresh) {
         const excess = maxDrivenSlip - tcThresh;
         const correction = excess * tractionAssist * (beginner ? 3.0 : 1.9);
-        tcScale = clamp(1 - correction, isDrift ? 0.55 : 0.32, 1.0);
+        tcScale = clamp(1 - correction, 0.32, 1.0);
       }
     }
 
     let combustionTorqueNm = 0;
     const canFire =
       !state.engineBlown &&
+      !state.isCooked &&
       state.fuelLiters > 0.0001 &&
       this.revLimiterCutTimerS <= 0;
 
     if (canFire) {
-      combustionTorqueNm = dynamicWotTorqueNm * effectiveThrottle * limiterScale * tcScale;
+      const isgTorqueFillNm = computeIsgTorqueFillNm(vehicle, state.engineRpm, effectiveThrottle);
+      combustionTorqueNm =
+        (dynamicWotTorqueNm * effectiveThrottle + isgTorqueFillNm) * limiterScale * tcScale;
 
-      if (state.engineLimpMode) {
+      if (state.engineLimpMode || state.damageSeverity === 'limping') {
         combustionTorqueNm *= 0.65;
       }
 
@@ -393,35 +547,55 @@ export class PowertrainPlugin implements IModulusPlugin {
       }
     }
 
-    const rpmFrac = clamp(
-      (state.engineRpm - vehicle.idleRpm) / Math.max(500, vehicle.revLimiterRpm - vehicle.idleRpm),
-      0,
-      1.2
+    const engineFrictionTorqueNm = computeEngineFrictionTorqueNm(
+      state.engineRpm,
+      vehicle.idleRpm,
+      vehicle.revLimiterRpm,
+      build.engine.displacementL,
+      effectiveThrottle
     );
-    const engineBrakeScale = 16 + build.engine.displacementL * 13;
-    const closedThrottleFrac = 1 - effectiveThrottle * 0.85;
-    const engineFrictionTorqueNm = -engineBrakeScale * (0.18 + 0.82 * rpmFrac) * closedThrottleFrac;
 
     const netEngineTorqueNm = combustionTorqueNm + engineFrictionTorqueNm;
 
-    // 6. Smooth Progressive Launch Clutch & RPM Coupling
+    // 6. Clutch Engagement Profile (07_SPEC §2) & Rigid Clutch Lock (03_SPEC §2)
     const wheelImpliedRpm = (avgDrivenOmega * totalRatio * 60) / (2 * Math.PI);
     const inGear = state.gear !== 0 && !state.isShifting;
+    const manualClutch = 1 - clamp(input.clutch, 0, 1);
 
-    if (!inGear) {
+    if (state.gear === 0) {
       state.clutchEngagement = 0;
-    } else {
-      const manualClutch = 1 - clamp(input.clutch, 0, 1);
-      if (Math.abs(state.gear) === 1 && Math.abs(vFwd) < 2.6) {
-        // Crisp progressive launch slip: transmits ~78-100% torque smoothly without redline wheelspin shock
-        const launchProgress = clamp(Math.abs(vFwd) / 2.2, 0, 1);
-        const launchEngage =
-          effectiveThrottle > 0.05
-            ? clamp(0.78 + 0.22 * launchProgress, 0.78, 1.0)
-            : clamp(launchProgress, 0.15, 1.0);
-        state.clutchEngagement = manualClutch * launchEngage;
+    } else if (state.isShifting) {
+      if (gearboxFamily === 'h_pattern') {
+        // 07_SPEC §2: Clutch foot (1 - clutchEngagement) ramps 0->1 (0-35%), holds 1 (35-65%), 1->0 (65-100%)
+        const p = state.shiftProgress01;
+        if (p < 0.35) {
+          state.clutchEngagement = clamp(1 - p / 0.35, 0, 1);
+        } else if (p <= 0.65) {
+          state.clutchEngagement = 0;
+        } else {
+          state.clutchEngagement = clamp((p - 0.65) / 0.35, 0, 1);
+        }
+      } else if (gearboxFamily === 'sequential') {
+        // Standing launch only (`speedMs < 4.2`); rolling sequential shifts keep clutch engaged
+        state.clutchEngagement = state.speedMs < 4.2 ? 0.2 : manualClutch;
       } else {
-        state.clutchEngagement = Math.min(manualClutch, state.clutchEngagement + dt * 16);
+        // 7-Spd DCT: dual-clutch paddles, left foot rests on dead-pedal (`clutchEngagement = 1`)
+        state.clutchEngagement = manualClutch;
+      }
+    } else {
+      if (Math.abs(state.gear) === 1 && Math.abs(vFwd) < 2.6) {
+        if (gearboxFamily === 'dct_7') {
+          state.clutchEngagement = manualClutch;
+        } else {
+          const launchProgress = clamp(Math.abs(vFwd) / 2.2, 0, 1);
+          const launchEngage =
+            effectiveThrottle > 0.05
+              ? clamp(0.78 + 0.22 * launchProgress, 0.78, 1.0)
+              : clamp(launchProgress, 0.15, 1.0);
+          state.clutchEngagement = manualClutch * launchEngage;
+        }
+      } else {
+        state.clutchEngagement = Math.min(manualClutch, Math.min(1, state.clutchEngagement + dt * 24));
       }
     }
 
@@ -433,21 +607,24 @@ export class PowertrainPlugin implements IModulusPlugin {
       const nextOmega = omegaEngine + alphaEng * dt;
       state.engineRpm = (nextOmega * 60) / (2 * Math.PI);
     } else {
-      // Smooth launch RPM slip band so engine builds torque cleanly off the line without limiter bounce or RPM dip
+      const launchRpmCap = vehicle.propulsion === 'diesel' ? 1150 : 2100;
+      const launchRpm = vehicle.idleRpm + launchRpmCap * effectiveThrottle;
       const slipBlend =
-        Math.abs(state.gear) === 1 ? clamp(1 - Math.abs(vFwd) / 5.5, 0, 1) : 0;
-      const slipFloorRpm =
-        vehicle.idleRpm + (1850 * effectiveThrottle) * slipBlend;
-      const launchTargetRpm = Math.max(
-        vehicle.idleRpm * 0.88,
-        slipFloorRpm,
-        Math.min(wheelImpliedRpm, slipBlend > 0.15 ? vehicle.redlineRpm * 0.72 : vehicle.revLimiterRpm + 200)
-      );
-      const targetOmega = (launchTargetRpm * 2 * Math.PI) / 60;
-      const freeNextOmega = omegaEngine + (netEngineTorqueNm / engineInertia) * dt;
-      const lockStrength = clamp(state.clutchEngagement * 22 * dt, 0, 0.9);
-      const coupledOmega = freeNextOmega + (targetOmega - freeNextOmega) * lockStrength;
-      state.engineRpm = (coupledOmega * 60) / (2 * Math.PI);
+        Math.abs(state.gear) === 1 && wheelImpliedRpm < launchRpm
+          ? clamp((launchRpm - wheelImpliedRpm) / 500, 0, 1)
+          : 0;
+
+      if (state.clutchEngagement >= 0.95 && slipBlend === 0) {
+        // RIGID CLUTCH LOCK (03_SPEC §2): eliminates +452 RPM phantom clutch slip (<15 RPM slip)
+        state.engineRpm = wheelImpliedRpm;
+      } else {
+        // Smooth launch RPM slip band holding launchRpm until wheelImpliedRpm catches up (zero bogging)
+        const launchTargetRpm = Math.max(vehicle.idleRpm * 0.88, launchRpm, wheelImpliedRpm);
+        const targetOmega = (launchTargetRpm * 2 * Math.PI) / 60;
+        const lockStrength = clamp(state.clutchEngagement * 24 * dt, 0, 0.95);
+        const coupledOmega = omegaEngine + (targetOmega - omegaEngine) * lockStrength;
+        state.engineRpm = (coupledOmega * 60) / (2 * Math.PI);
+      }
     }
 
     state.engineRpm = clamp(
@@ -459,31 +636,43 @@ export class PowertrainPlugin implements IModulusPlugin {
     state.engineTorqueNm = netEngineTorqueNm;
     state.enginePowerHp = Math.max(0, (combustionTorqueNm * state.engineRpm) / 7127);
     state.engineLoad = clamp(
-      canFire ? effectiveThrottle * (0.35 + 0.65 * clamp(combustionTorqueNm / Math.max(40, vehicle.peakTorqueNm), 0, 1.2)) : 0,
+      canFire
+        ? effectiveThrottle * (0.35 + 0.65 * clamp(combustionTorqueNm / Math.max(40, vehicle.peakTorqueNm), 0, 1.2))
+        : 0,
       0,
       1
     );
 
-    // 7. Dynamic Fuel Consumption
+    // 7. Dynamic Fuel Consumption & Fuel-Dry COOKED check
     if (!state.engineBlown && state.fuelLiters > 0) {
       const powerFrac = clamp(state.enginePowerHp / Math.max(1, vehicle.peakPowerHp), 0, 1.25);
       const burnRateLPerS = vehicle.fuelBurnRateLPerSecAtMaxPower * (0.035 + 0.965 * powerFrac);
       state.fuelLiters = Math.max(0, state.fuelLiters - burnRateLPerS * dt);
+      if (state.fuelLiters <= 0) {
+        syncDamageBandAndCookedState(state, vehicle, this.ctx?.events);
+      }
     }
 
-    // 8. Wheel Drive Torque Distribution & Differential Vectoring (with driveline damage factor)
+    // 8. Wheel Drive Torque Distribution, Differential Vectoring & Smooth 48V ISG Regen Taper
     for (let i = 0; i < 4; i++) {
       state.wheels[i].driveTorqueNm = 0;
     }
 
-    const drivelineHealth = 1 - clamp(state.damageZones[9] ?? 0, 0, 1) * 0.32;
+    // Phase 1 Hurt/Limping driveline drag penalty (-15% in hurt, worsens slightly toward 0.95)
+    const drivelineZone = clamp(state.damageZones[9] ?? 0, 0, 1);
+    const bandDrivelineMult =
+      state.damageSeverity === 'hurt'
+        ? 0.85
+        : state.damageSeverity === 'limping'
+          ? 0.85 * (1 - clamp((drivelineZone - 0.55) / 0.45, 0, 1) * 0.25)
+          : 1.0 - drivelineZone * 0.15;
 
-    if (inGear && state.clutchEngagement > 0.02 && Math.abs(totalRatio) > 0.01) {
+    if (!state.isCooked && inGear && state.clutchEngagement > 0.02 && Math.abs(totalRatio) > 0.01) {
       let totalWheelTorqueNm =
         netEngineTorqueNm *
         totalRatio *
         vehicle.drivetrainLossEfficiency *
-        drivelineHealth *
+        bandDrivelineMult *
         state.clutchEngagement;
 
       if (state.gear >= 1 && Math.abs(avgDrivenOmega) < 0.8 && totalWheelTorqueNm < 0) {
@@ -555,6 +744,30 @@ export class PowertrainPlugin implements IModulusPlugin {
         );
         state.wheels[2].driveTorqueNm = tRL;
         state.wheels[3].driveTorqueNm = tRR;
+      }
+    }
+
+    // 9. Smooth 48V Mild Hybrid ISG Regen Braking Taper (03_SPEC §2)
+    //    Coupled to rear slip ratio & EBD/ABS: smoothly fades to 0 before rear lockup (zero 60Hz chatter).
+    const maxIsgRegenNm = vehicle.isgRegenTorqueNm ?? 0;
+    if (
+      vehicle.propulsion === 'mild_hybrid_48v' &&
+      maxIsgRegenNm > 0 &&
+      !state.isCooked &&
+      state.gear >= 1 &&
+      vFwd > 2.2 &&
+      effectiveThrottle < 0.05
+    ) {
+      const rearSlipRatio = Math.min(state.wheels[2].slipRatio, state.wheels[3].slipRatio);
+      const regenScale = computeIsgRegenScale(rearSlipRatio);
+      if (regenScale > 0) {
+        const brakeDemand = clamp(input.brake, 0, 1);
+        // Gentle lift-off regen (22%) + blended brake regen up to 100%, scaled smoothly by rear slip taper
+        const regenCmd = (0.22 + 0.78 * brakeDemand) * regenScale;
+        const speedFade = clamp((vFwd - 2.2) / 5.0, 0, 1);
+        const regenPerRearWheelNm = -maxIsgRegenNm * regenCmd * speedFade * 0.5;
+        state.wheels[2].driveTorqueNm += regenPerRearWheelNm;
+        state.wheels[3].driveTorqueNm += regenPerRearWheelNm;
       }
     }
   }

@@ -8,6 +8,9 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc --noEmit",
+    "test:unit": "vitest run --pool=threads",
+    "test:e2e": "playwright test",
+    "verify:phase1": "tsc --noEmit && vitest run --pool=threads tests/sim-truth.spec.ts tests/damage-cooked.spec.ts tests/ai-pilot-maps.spec.ts tests/cockpit-ik.spec.ts tests/controls-sensitivity.spec.ts && playwright test tests/mobile-landscape.spec.ts",
     "preview": "vite preview",
     "db:migrate:local": "wrangler d1 migrations apply modulus-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply modulus-db --remote",
@@ -25,6 +28,7 @@
   "devDependencies": {
     "@cloudflare/vite-plugin": "^1.0.3",
     "@cloudflare/workers-types": "^5.20261123.1",
+    "@playwright/test": "^1.65.1",
     "@resvg/resvg-js": "^2.6.2",
     "@tailwindcss/vite": "^4.0.12",
     "@types/node": "^22.13.9",
@@ -35,6 +39,7 @@
     "tailwindcss": "^4.0.12",
     "typescript": "^5.8.2",
     "vite": "^6.2.1",
+    "vitest": "^5.1.2",
     "wrangler": "^4.4.0"
   }
 }
